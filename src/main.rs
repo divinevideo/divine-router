@@ -3501,7 +3501,9 @@ mod tests {
             "divine.video:443",
             "dvines.org",
         ] {
-            for page in STATIC_LEGAL_PATHS {
+            // Listed independently of STATIC_LEGAL_PATHS so dropping a page
+            // from the allowlist fails this test.
+            for page in ["/safety", "/terms", "/privacy", "/dmca", "/delete-account"] {
                 for path in [page.to_string(), format!("{page}/")] {
                     for ua in scrapers {
                         assert!(
