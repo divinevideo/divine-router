@@ -511,6 +511,55 @@ fn apply_passthrough_headers(
     req.overwrite_header("x-forwarded-proto", headers.forwarded_proto);
 }
 
+trait SharedBackendCacheTarget {
+    fn cache_url(&self) -> &Url;
+    fn override_cache_key(&mut self, key: [u8; 32]);
+}
+
+impl SharedBackendCacheTarget for Request {
+    fn cache_url(&self) -> &Url {
+        self.get_url()
+    }
+
+    fn override_cache_key(&mut self, key: [u8; 32]) {
+        self.set_cache_key(key);
+    }
+}
+
+/// Whether a passthrough send reads Fastly's readthrough cache under the
+/// rewritten backend `Host` and so needs a per-public-host key. Pass requests
+/// skip the cache, and strict TV sets its own host-scoped key.
+fn needs_shared_backend_cache_key(cache_mode: PassthroughCacheMode, strict_tv: bool) -> bool {
+    !strict_tv && matches!(cache_mode, PassthroughCacheMode::Cacheable { .. })
+}
+
+/// Rewrites a passthrough request for its backend. The cache key is set in the
+/// same step as the `Host` rewrite so a cacheable send cannot use the shared
+/// backend `Host` as its key.
+fn forward_to_shared_backend(
+    req: &mut (impl PassthroughHeaderTarget + SharedBackendCacheTarget),
+    headers: PassthroughHeaders<'_>,
+    backend: &str,
+    isolate_cache: bool,
+) {
+    if isolate_cache {
+        let key = shared_backend_cache_key(headers.original_host, backend, req.cache_url());
+        req.override_cache_key(key);
+    }
+    apply_passthrough_headers(req, headers);
+}
+
+/// Rewrites an active username request for divine-web, keyed by its public host.
+fn forward_profile_to_main_backend(
+    req: &mut (impl PassthroughHeaderTarget + SharedBackendCacheTarget),
+    original_host: &str,
+) {
+    let key = shared_backend_cache_key(original_host, MAIN_BACKEND, req.cache_url());
+    req.override_cache_key(key);
+    req.overwrite_header("host", MAIN_BACKEND_HOST);
+    req.overwrite_header("x-original-host", original_host);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ApiCachePolicy {
     cacheable: bool,
@@ -918,6 +967,8 @@ fn normalized_public_host(host: &str) -> String {
 /// rewrite every public host forwarded to one backend would share entries.
 /// `divine.video/` could then serve a `404` filled by an `alice.divine.video/`
 /// request. Keying on the public host keeps each host in its own namespace.
+/// Single-URL purges do not compute this key, so invalidate these entries with
+/// surrogate-key purges or purge-all.
 fn shared_backend_cache_key(public_host: &str, backend: &str, url: &Url) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(b"divine-router:shared-backend:v1\0");
@@ -1151,11 +1202,6 @@ fn passthrough(req: Request, backend: &str, original_host: &str) -> Result<Respo
                 fallback_ttl_secs,
                 honors_origin_stale_if_error,
             } => {
-                req.set_cache_key(shared_backend_cache_key(
-                    original_host,
-                    backend,
-                    req.get_url(),
-                ));
                 if should_register_cache_hook(fallback_ttl_secs, honors_origin_stale_if_error) {
                     req.set_after_send(move |candidate| {
                         match candidate_cache_action(
@@ -1194,7 +1240,12 @@ fn passthrough(req: Request, backend: &str, original_host: &str) -> Result<Respo
         }
     }
 
-    apply_passthrough_headers(&mut req, headers);
+    forward_to_shared_backend(
+        &mut req,
+        headers,
+        backend,
+        needs_shared_backend_cache_key(cache_mode, strict_tv),
+    );
     let mut response = match req.send(backend) {
         Ok(response) => response,
         Err(error) if strict_tv => {
@@ -1471,10 +1522,7 @@ fn serve_profile(_username: &str, _data: &UsernameData, req: Request) -> Result<
     let original_host = req.get_header_str("host").unwrap_or("").to_string();
 
     let mut req = req;
-    let cache_key = shared_backend_cache_key(&original_host, MAIN_BACKEND, req.get_url());
-    req.set_cache_key(cache_key);
-    req.set_header(header::HOST, MAIN_BACKEND_HOST);
-    req.set_header("X-Original-Host", &original_host);
+    forward_profile_to_main_backend(&mut req, &original_host);
     Ok(req.send(MAIN_BACKEND)?)
 }
 
@@ -2806,7 +2854,7 @@ mod tests {
         let url = Url::parse("https://divine.video/").unwrap();
         let apex = shared_backend_cache_key("divine.video", MAIN_BACKEND, &url);
         // Both requests reach the backend with the same rewritten Host and path.
-        let subdomain = shared_backend_cache_key("nonexistent.divine.video", MAIN_BACKEND, &url);
+        let subdomain = shared_backend_cache_key("alice.divine.video", MAIN_BACKEND, &url);
         assert_ne!(apex, subdomain);
         assert_ne!(
             apex,
@@ -2840,6 +2888,111 @@ mod tests {
                 &Url::parse("http://divine.video/").unwrap()
             )
         );
+    }
+
+    #[derive(Default)]
+    struct ForwardRecorder {
+        url: Option<Url>,
+        headers: Vec<(&'static str, String)>,
+        cache_key: Option<[u8; 32]>,
+    }
+
+    impl ForwardRecorder {
+        fn new(url: &str) -> Self {
+            Self {
+                url: Some(Url::parse(url).unwrap()),
+                ..Self::default()
+            }
+        }
+
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .rev()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.as_str())
+        }
+    }
+
+    impl PassthroughHeaderTarget for ForwardRecorder {
+        fn overwrite_header(&mut self, name: &'static str, value: &str) {
+            self.headers.push((name, value.to_string()));
+        }
+    }
+
+    impl SharedBackendCacheTarget for ForwardRecorder {
+        fn cache_url(&self) -> &Url {
+            self.url.as_ref().unwrap()
+        }
+
+        fn override_cache_key(&mut self, key: [u8; 32]) {
+            self.cache_key = Some(key);
+        }
+    }
+
+    fn forward_passthrough(public_host: &str, url: &str) -> ForwardRecorder {
+        let mut req = ForwardRecorder::new(url);
+        let path = req.cache_url().path().to_string();
+        let mode = passthrough_cache_mode(public_host, "GET", &path, false, false, MAIN_BACKEND);
+        let headers = passthrough_headers(MAIN_BACKEND, public_host, "https");
+        forward_to_shared_backend(
+            &mut req,
+            headers,
+            MAIN_BACKEND,
+            needs_shared_backend_cache_key(mode, false),
+        );
+        req
+    }
+
+    #[test]
+    fn forwarded_apex_and_profile_requests_do_not_share_a_cache_key() {
+        let apex = forward_passthrough("divine.video", "https://divine.video/");
+        let mut profile = ForwardRecorder::new("https://alice.divine.video/");
+        forward_profile_to_main_backend(&mut profile, "alice.divine.video");
+
+        // Same backend Host and path, which Fastly's default key would merge.
+        assert_eq!(apex.header("host"), Some(MAIN_BACKEND_HOST));
+        assert_eq!(profile.header("host"), Some(MAIN_BACKEND_HOST));
+        assert_eq!(
+            profile.header("x-original-host"),
+            Some("alice.divine.video")
+        );
+        let apex_key = apex.cache_key.expect("apex passthrough is cacheable");
+        let profile_key = profile.cache_key.expect("profile forward sets a key");
+        assert_ne!(apex_key, profile_key);
+        assert_eq!(
+            profile_key,
+            shared_backend_cache_key("alice.divine.video", MAIN_BACKEND, profile.cache_url())
+        );
+    }
+
+    #[test]
+    fn forwarded_passthrough_hosts_on_the_same_path_get_distinct_cache_keys() {
+        let apex = forward_passthrough("divine.video", "https://divine.video/");
+        let alternate = forward_passthrough("dvines.org", "https://dvines.org/");
+        assert_eq!(apex.header("host"), alternate.header("host"));
+        assert_ne!(apex.cache_key.unwrap(), alternate.cache_key.unwrap());
+    }
+
+    #[test]
+    fn shared_backend_cache_key_applies_only_to_cacheable_non_strict_sends() {
+        let cacheable = PassthroughCacheMode::Cacheable {
+            fallback_ttl_secs: None,
+            honors_origin_stale_if_error: false,
+        };
+        assert!(needs_shared_backend_cache_key(cacheable, false));
+        assert!(!needs_shared_backend_cache_key(cacheable, true));
+        assert!(!needs_shared_backend_cache_key(
+            PassthroughCacheMode::Pass,
+            false
+        ));
+
+        let pass = forward_passthrough(
+            "divine.video",
+            "https://divine.video/.well-known/nostr.json",
+        );
+        assert_eq!(pass.header("host"), Some(MAIN_BACKEND_HOST));
+        assert_eq!(pass.cache_key, None);
     }
 
     #[test]
