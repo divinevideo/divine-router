@@ -139,6 +139,8 @@ def configure_api_pull_zone(
         "CacheControlMaxAgeOverride": -1,  # Respect origin Cache-Control
         "CacheControlPublicMaxAgeOverride": -1,
         "EnableWebSockets": True,
+        # The middleware rewrites Host to one shared origin host, so the cache key
+        # must keep the public hostname or divine.video/ and *.divine.video/ collide.
         "EnableHostnameVary": True,
         "EnableCountryCodeVary": False,
         "DisableCookies": False,

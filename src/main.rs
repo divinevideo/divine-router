@@ -899,6 +899,40 @@ fn strict_tv_cache_key(public_host: &str, url: &Url) -> [u8; 32] {
     hash.finalize().into()
 }
 
+/// Lowercases the public host and drops any port and trailing dot, so
+/// `Divine.Video:443` and `divine.video.` share one cache namespace.
+fn normalized_public_host(host: &str) -> String {
+    let hostname = host.rsplit_once(':').map_or(host, |(name, port)| {
+        if port.bytes().all(|byte| byte.is_ascii_digit()) {
+            name
+        } else {
+            host
+        }
+    });
+    hostname.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Cache key for requests whose `Host` is rewritten to a shared backend host.
+///
+/// Fastly's default key is the `Host` header plus the URL path, so after the
+/// rewrite every public host forwarded to one backend would share entries.
+/// `divine.video/` could then serve a `404` filled by an `alice.divine.video/`
+/// request. Keying on the public host keeps each host in its own namespace.
+fn shared_backend_cache_key(public_host: &str, backend: &str, url: &Url) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"divine-router:shared-backend:v1\0");
+    hash.update(normalized_public_host(public_host).as_bytes());
+    hash.update(b"\0");
+    hash.update(backend.as_bytes());
+    hash.update(b"\0");
+    hash.update(url.scheme().as_bytes());
+    hash.update(b"\0");
+    hash.update(url.path().as_bytes());
+    hash.update(b"\0");
+    hash.update(url.query().unwrap_or("").as_bytes());
+    hash.finalize().into()
+}
+
 fn strict_tv_response_allowed(status: StatusCode, policy: Option<&str>) -> bool {
     status.is_client_error()
         || status.is_server_error()
@@ -1117,6 +1151,11 @@ fn passthrough(req: Request, backend: &str, original_host: &str) -> Result<Respo
                 fallback_ttl_secs,
                 honors_origin_stale_if_error,
             } => {
+                req.set_cache_key(shared_backend_cache_key(
+                    original_host,
+                    backend,
+                    req.get_url(),
+                ));
                 if should_register_cache_hook(fallback_ttl_secs, honors_origin_stale_if_error) {
                     req.set_after_send(move |candidate| {
                         match candidate_cache_action(
@@ -1432,6 +1471,8 @@ fn serve_profile(_username: &str, _data: &UsernameData, req: Request) -> Result<
     let original_host = req.get_header_str("host").unwrap_or("").to_string();
 
     let mut req = req;
+    let cache_key = shared_backend_cache_key(&original_host, MAIN_BACKEND, req.get_url());
+    req.set_cache_key(cache_key);
     req.set_header(header::HOST, MAIN_BACKEND_HOST);
     req.set_header("X-Original-Host", &original_host);
     Ok(req.send(MAIN_BACKEND)?)
@@ -2758,6 +2799,77 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[test]
+    fn shared_backend_cache_key_isolates_public_hosts_on_the_same_path() {
+        let url = Url::parse("https://divine.video/").unwrap();
+        let apex = shared_backend_cache_key("divine.video", MAIN_BACKEND, &url);
+        // Both requests reach the backend with the same rewritten Host and path.
+        let subdomain = shared_backend_cache_key("nonexistent.divine.video", MAIN_BACKEND, &url);
+        assert_ne!(apex, subdomain);
+        assert_ne!(
+            apex,
+            shared_backend_cache_key("www.divine.video", MAIN_BACKEND, &url)
+        );
+        assert_ne!(
+            apex,
+            shared_backend_cache_key(
+                "divine.video",
+                MAIN_BACKEND,
+                &Url::parse("https://divine.video/?a=1").unwrap()
+            )
+        );
+        assert_ne!(
+            apex,
+            shared_backend_cache_key(
+                "divine.video",
+                MAIN_BACKEND,
+                &Url::parse("https://divine.video/discovery").unwrap()
+            )
+        );
+        assert_ne!(
+            apex,
+            shared_backend_cache_key("divine.video", ACTIVITYPUB_BACKEND, &url)
+        );
+        assert_ne!(
+            apex,
+            shared_backend_cache_key(
+                "divine.video",
+                MAIN_BACKEND,
+                &Url::parse("http://divine.video/").unwrap()
+            )
+        );
+    }
+
+    #[test]
+    fn shared_backend_cache_key_ignores_host_spelling_and_url_authority() {
+        let url = Url::parse("https://divine.video/").unwrap();
+        let apex = shared_backend_cache_key("divine.video", MAIN_BACKEND, &url);
+        for spelling in ["DIVINE.VIDEO", "divine.video:443", "divine.video."] {
+            assert_eq!(
+                apex,
+                shared_backend_cache_key(spelling, MAIN_BACKEND, &url),
+                "{spelling}"
+            );
+        }
+        // The public host argument decides the namespace, not the URL authority.
+        let backend_url = Url::parse(&format!("https://{MAIN_BACKEND_HOST}/")).unwrap();
+        assert_eq!(
+            apex,
+            shared_backend_cache_key("divine.video", MAIN_BACKEND, &backend_url)
+        );
+    }
+
+    #[test]
+    fn normalized_public_host_keeps_non_port_suffixes() {
+        assert_eq!(
+            normalized_public_host("Alice.Divine.Video:8443"),
+            "alice.divine.video"
+        );
+        assert_eq!(normalized_public_host("[::1]"), "[::1]");
+        assert_eq!(normalized_public_host("[::1]:8080"), "[::1]");
+        assert_eq!(normalized_public_host(""), "");
     }
 
     #[test]
