@@ -109,15 +109,60 @@ fn is_assistant_guide_only_user_agent(user_agent: &str) -> bool {
     user_agent_matches_any_token(user_agent, ASSISTANT_GUIDE_ONLY_USER_AGENTS)
 }
 
-/// Static legal and compliance pages on the owned apex domains. App-store
-/// policy checks fetch these with generic crawler user agents such as
-/// `GoogleOther` and reject the app when they do not load. `divine-web` serves
-/// them as static HTML with no origin or ClickHouse queries.
-const STATIC_LEGAL_PATHS: &[&str] = &["/safety", "/terms", "/privacy", "/dmca", "/delete-account"];
+/// Static legal, about, and informational pages on the owned web hosts
+/// (`divine.video`, `www.divine.video`, `dvines.org`, `www.dvines.org`).
+/// App-store policy checks and assistant fetchers load these with crawler user
+/// agents such as `GoogleOther` or `ChatGPT-User`. `divine-web` serves them as
+/// static HTML or edge 301 redirects to `about.divine.video` with no origin or
+/// ClickHouse queries.
+const STATIC_PUBLIC_INFO_PATHS: &[&str] = &[
+    // Legal and compliance
+    "/safety",
+    "/terms",
+    "/privacy",
+    "/dmca",
+    "/delete-account",
+    // About, press, and news (301 redirects to about.divine.video)
+    "/about",
+    "/press",
+    "/news",
+    "/media-resources",
+    "/news/vine-revisited",
+    // Product descriptions, help, FAQ, and family guides
+    "/faq",
+    "/services",
+    "/support",
+    "/authenticity",
+    "/human-created",
+    "/proofmode",
+    "/open-source",
+    "/kids",
+    "/age-review",
+    "/download",
+    "/exit",
+    "/account-portability",
+    "/get-embed",
+    "/merch",
+    "/supporters",
+    "/family",
+    "/family/talking-to-your-teen",
+    "/family/media-plan",
+    "/family/when-something-goes-wrong",
+    "/family/safety-tools",
+];
 
-fn is_static_legal_path(path: &str) -> bool {
+fn is_static_public_info_path(path: &str) -> bool {
     let path = path.strip_suffix('/').unwrap_or(path);
-    STATIC_LEGAL_PATHS.contains(&path)
+    STATIC_PUBLIC_INFO_PATHS.contains(&path)
+}
+
+fn is_owned_web_host(hostname: &str) -> bool {
+    let bare = hostname
+        .get(..4)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("www."))
+        .and_then(|_| hostname.get(4..))
+        .unwrap_or(hostname);
+    is_owned_apex_domain(bare)
 }
 
 fn is_scraper_exempt_path(host: &str, path: &str) -> bool {
@@ -127,8 +172,8 @@ fn is_scraper_exempt_path(host: &str, path: &str) -> bool {
     let hostname = host.split(':').next().unwrap_or(host);
     path.starts_with("/.well-known/")
         || (path == "/robots.txt" && !matches!(classify_host(host), HostType::Username(_)))
-        || (is_owned_apex_domain(hostname)
-            && (is_activitypub_path(path) || is_static_legal_path(path)))
+        || (is_owned_apex_domain(hostname) && is_activitypub_path(path))
+        || (is_owned_web_host(hostname) && is_static_public_info_path(path))
 }
 
 fn is_assistant_guide_request(method: &str, path: &str) -> bool {
@@ -3486,7 +3531,7 @@ mod tests {
     }
 
     #[test]
-    fn test_static_legal_pages_are_exempt_on_owned_apex_only() {
+    fn test_static_public_info_pages_are_exempt_on_owned_web_hosts_only() {
         let scrapers = [
             "GoogleOther",
             "Mozilla/5.0 (compatible; GoogleOther)",
@@ -3494,16 +3539,52 @@ mod tests {
             "GoogleOther-Video/1.0",
             "GPTBot/1.2",
             "ChatGPT-User/1.0",
+            "Claude-Web/1.0",
+            "PerplexityBot/1.0",
         ];
         for host in [
             "divine.video",
             "DIVINE.VIDEO",
             "divine.video:443",
+            "www.divine.video",
+            "WWW.DIVINE.VIDEO",
             "dvines.org",
+            "www.dvines.org",
         ] {
-            // Listed independently of STATIC_LEGAL_PATHS so dropping a page
+            // Listed independently of STATIC_PUBLIC_INFO_PATHS so dropping a page
             // from the allowlist fails this test.
-            for page in ["/safety", "/terms", "/privacy", "/dmca", "/delete-account"] {
+            for page in [
+                "/safety",
+                "/terms",
+                "/privacy",
+                "/dmca",
+                "/delete-account",
+                "/about",
+                "/press",
+                "/news",
+                "/media-resources",
+                "/news/vine-revisited",
+                "/faq",
+                "/services",
+                "/support",
+                "/authenticity",
+                "/human-created",
+                "/proofmode",
+                "/open-source",
+                "/kids",
+                "/age-review",
+                "/download",
+                "/exit",
+                "/account-portability",
+                "/get-embed",
+                "/merch",
+                "/supporters",
+                "/family",
+                "/family/talking-to-your-teen",
+                "/family/media-plan",
+                "/family/when-something-goes-wrong",
+                "/family/safety-tools",
+            ] {
                 for path in [page.to_string(), format!("{page}/")] {
                     for ua in scrapers {
                         assert!(
@@ -3521,11 +3602,18 @@ mod tests {
                 "/video/abc",
                 "/feed",
                 "/discovery",
+                "/trending",
+                "/popular",
+                "/leaderboard",
+                "/hashtags",
                 "/api/videos/123",
                 "/safety/../api/videos/123",
                 "/safety/extra",
                 "/safety//",
                 "/safetyx",
+                "/about/extra",
+                "/family/other",
+                "/exit/start",
                 "/terms.json",
                 "/",
             ] {
@@ -3535,10 +3623,12 @@ mod tests {
                 );
             }
             for host in ["alice.divine.video", "api.divine.video", "example.com"] {
-                assert!(
-                    should_block_scraper_for_host(host, "GET", "/safety", Some(ua)),
-                    "expected {ua} to stay blocked on {host}/safety"
-                );
+                for path in ["/safety", "/about", "/faq"] {
+                    assert!(
+                        should_block_scraper_for_host(host, "GET", path, Some(ua)),
+                        "expected {ua} to stay blocked on {host}{path}"
+                    );
+                }
             }
         }
     }
