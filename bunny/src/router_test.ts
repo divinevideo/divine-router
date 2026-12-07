@@ -328,6 +328,16 @@ Deno.test("cache policy, stale-if-error, and well-known bypass rules", () => {
     passthroughCacheMode("api.divine.video", "GET", "/api/search", false, false, FUNNELCAKE_API_BACKEND),
     { kind: "Cacheable", fallbackTtlSecs: 30, honorsOriginStaleIfError: true },
   );
+  const restorationsMode = passthroughCacheMode(
+    "api.divine.video",
+    "GET",
+    "/api/videos/recent-restorations",
+    false,
+    false,
+    FUNNELCAKE_API_BACKEND,
+  );
+  assertEquals(restorationsMode, { kind: "Cacheable", fallbackTtlSecs: 30, honorsOriginStaleIfError: false });
+  assertEquals(staleIfErrorOverrideSecs(restorationsMode), 0);
   assertEquals(
     passthroughCacheMode("api.divine.video", "GET", "/feed/global.xml", false, false, FUNNELCAKE_API_BACKEND),
     { kind: "Cacheable", fallbackTtlSecs: null, honorsOriginStaleIfError: true },
