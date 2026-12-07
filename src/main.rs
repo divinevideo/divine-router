@@ -662,6 +662,8 @@ fn honors_origin_stale_if_error(
         && method.eq_ignore_ascii_case("GET")
         && !has_authorization
         && !is_websocket_upgrade
+        // The origin enforces an hourly batch expiry for this paginated feed.
+        && path != "/api/videos/recent-restorations"
         && (policy.cacheable || is_rss_feed_path(path))
 }
 
@@ -2569,6 +2571,26 @@ mod tests {
                 honors_origin_stale_if_error: true,
             }
         );
+    }
+
+    #[test]
+    fn test_restorations_keep_short_edge_cache_without_stale_fallback() {
+        let cache_mode = passthrough_cache_mode(
+            "api.divine.video",
+            "GET",
+            "/api/videos/recent-restorations",
+            false,
+            false,
+            FUNNELCAKE_API_BACKEND,
+        );
+        assert_eq!(
+            cache_mode,
+            PassthroughCacheMode::Cacheable {
+                fallback_ttl_secs: Some(30),
+                honors_origin_stale_if_error: false,
+            }
+        );
+        assert_eq!(stale_if_error_override_secs(cache_mode), Some(0));
     }
 
     #[test]
