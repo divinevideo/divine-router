@@ -58,6 +58,13 @@ class DeployBunnyTests(unittest.TestCase):
             ), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 return deploy_bunny.main(["--name", "x", "--mode", mode, "--bundle", bundle.name])
 
+    def test_pull_zone_cache_key_varies_on_public_hostname(self):
+        client = FakeClient()
+        deploy_bunny.configure_api_pull_zone(client, 7)
+        settings = next(body for method, path, body in client.calls if method == "POST" and path == "/pullzone/7")
+        # Origin requests share one rewritten Host, so the public hostname must stay in the key.
+        self.assertIs(settings["EnableHostnameVary"], True)
+
     def test_refuses_to_overwrite_script_of_other_type(self):
         client = FakeClient(scripts=[{"Id": 1, "Name": "x", "ScriptType": 1}])
         self.assertEqual(self._run(client, "middleware"), 2)
