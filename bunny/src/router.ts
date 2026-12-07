@@ -416,6 +416,8 @@ export function honorsOriginStaleIfError(
     method.toUpperCase() === "GET" &&
     !hasAuthorization &&
     !isWebsocketUpgrade &&
+    // The origin enforces an hourly batch expiry for this paginated feed.
+    path !== "/api/videos/recent-restorations" &&
     (policy.cacheable || isRssFeedPath(path))
   );
 }
