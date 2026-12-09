@@ -2,7 +2,7 @@
 // ABOUTME: Routes username.divine.video to profiles, passes through system subdomains
 
 use fastly::http::request::SendErrorCause;
-use fastly::http::{StatusCode, Url, header};
+use fastly::http::{HeaderName, HeaderValue, StatusCode, Url, header};
 use fastly::kv_store::KVStore;
 use fastly::{Error, Request, Response};
 use serde::{Deserialize, Serialize};
@@ -662,11 +662,16 @@ fn passthrough_headers<'a>(
 }
 
 trait PassthroughHeaderTarget {
+    fn header_values(&self, name: HeaderName) -> impl Iterator<Item = &HeaderValue>;
     fn overwrite_header(&mut self, name: &'static str, value: &str);
     fn remove_header_by_name(&mut self, name: &'static str);
 }
 
 impl PassthroughHeaderTarget for Request {
+    fn header_values(&self, name: HeaderName) -> impl Iterator<Item = &HeaderValue> {
+        self.get_header_all(name)
+    }
+
     fn overwrite_header(&mut self, name: &'static str, value: &str) {
         self.set_header(name, value);
     }
@@ -686,19 +691,33 @@ fn apply_passthrough_headers(
     req.overwrite_header("x-forwarded-proto", headers.forwarded_proto);
 }
 
-fn apply_client_class_header(
-    req: &mut impl PassthroughHeaderTarget,
-    user_agent: Option<&str>,
-) -> ClientClass {
-    let client_class = classify_client_class(user_agent);
+fn is_websocket_upgrade(req: &impl PassthroughHeaderTarget) -> bool {
+    req.header_values(header::UPGRADE)
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|protocol| protocol.trim().eq_ignore_ascii_case("websocket"))
+}
+
+fn apply_client_class_header(req: &mut impl PassthroughHeaderTarget) {
+    let user_agent = req
+        .header_values(header::USER_AGENT)
+        .next()
+        .map(|value| String::from_utf8_lossy(value.as_bytes()));
+    let client_class = classify_client_class(user_agent.as_deref());
     req.overwrite_header(CLIENT_CLASS_HEADER, client_class.as_str());
-    client_class
 }
 
 fn apply_normalized_accept_encoding(
     req: &mut impl PassthroughHeaderTarget,
-    normalized: Option<&'static str>,
+    policy: AcceptEncodingPolicy,
 ) {
+    let normalized = {
+        let values: Vec<_> = req
+            .header_values(header::ACCEPT_ENCODING)
+            .map(|value| String::from_utf8_lossy(value.as_bytes()))
+            .collect();
+        policy.normalize(&values.join(","))
+    };
     match normalized {
         Some(encoding) => req.overwrite_header("accept-encoding", encoding),
         None => req.remove_header_by_name("accept-encoding"),
@@ -709,14 +728,13 @@ fn apply_passthrough_request_headers(
     req: &mut impl PassthroughHeaderTarget,
     backend: &str,
     headers: PassthroughHeaders<'_>,
-    user_agent: Option<&str>,
-    normalized_accept_encoding: Option<Option<&'static str>>,
+    encoding_policy: Option<AcceptEncodingPolicy>,
 ) {
-    if let Some(normalized) = normalized_accept_encoding {
-        apply_normalized_accept_encoding(req, normalized);
+    if let Some(policy) = encoding_policy {
+        apply_normalized_accept_encoding(req, policy);
     }
     if backend == MAIN_BACKEND {
-        apply_client_class_header(req, user_agent);
+        apply_client_class_header(req);
     }
     apply_passthrough_headers(req, headers);
 }
@@ -724,15 +742,14 @@ fn apply_passthrough_request_headers(
 fn apply_profile_request_headers(
     req: &mut impl PassthroughHeaderTarget,
     original_host: &str,
-    user_agent: Option<&str>,
-    normalized_accept_encoding: Option<Option<&'static str>>,
+    method: &str,
 ) {
-    if let Some(normalized) = normalized_accept_encoding {
-        apply_normalized_accept_encoding(req, normalized);
+    if should_normalize_profile_accept_encoding(method, is_websocket_upgrade(req)) {
+        apply_normalized_accept_encoding(req, AcceptEncodingPolicy::PreserveBrAndGzip);
     }
     req.overwrite_header("host", MAIN_BACKEND_HOST);
     req.overwrite_header("x-original-host", original_host);
-    apply_client_class_header(req, user_agent);
+    apply_client_class_header(req);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1336,10 +1353,7 @@ fn passthrough(req: Request, backend: &str, original_host: &str) -> Result<Respo
     };
     let headers = passthrough_headers(backend, original_host, request_scheme);
     let has_authorization = req.contains_header(header::AUTHORIZATION);
-    let is_websocket_upgrade = req
-        .get_header_str(header::UPGRADE)
-        .map(|value| value.eq_ignore_ascii_case("websocket"))
-        .unwrap_or(false);
+    let is_websocket_upgrade = is_websocket_upgrade(&req);
     let tv_request = if backend == FUNNELCAKE_API_BACKEND
         && matches!(classify_host(original_host), HostType::System(ref subdomain) if subdomain == "api")
         && req.get_method_str().eq_ignore_ascii_case("GET")
@@ -1424,31 +1438,14 @@ fn passthrough(req: Request, backend: &str, original_host: &str) -> Result<Respo
         }
     }
 
-    let normalized_ae = accept_encoding_policy(
+    let encoding_policy = accept_encoding_policy(
         cache_mode,
         backend,
         original_host,
         req.get_method_str(),
         &path,
-    )
-    .map(|policy| {
-        req.get_header_str(header::ACCEPT_ENCODING)
-            .and_then(|value| policy.normalize(value))
-    });
-    let user_agent = (backend == MAIN_BACKEND)
-        .then(|| {
-            req.get_header_str_lossy(header::USER_AGENT)
-                .map(std::borrow::Cow::into_owned)
-        })
-        .flatten();
-
-    apply_passthrough_request_headers(
-        &mut req,
-        backend,
-        headers,
-        user_agent.as_deref(),
-        normalized_ae,
     );
+    apply_passthrough_request_headers(&mut req, backend, headers, encoding_policy);
     let mut response = match req.send(backend) {
         Ok(response) => response,
         Err(error) if strict_tv => {
@@ -1724,28 +1721,9 @@ fn serve_profile(_username: &str, _data: &UsernameData, req: Request) -> Result<
     // subdomain profiles by injecting window.__DIVINE_USER__ into the SPA
     // HTML and serving it directly.
     let original_host = req.get_header_str("host").unwrap_or("").to_string();
-    let is_websocket_upgrade = req
-        .get_header_str(header::UPGRADE)
-        .map(|value| value.eq_ignore_ascii_case("websocket"))
-        .unwrap_or(false);
-    let normalized_ae =
-        should_normalize_profile_accept_encoding(req.get_method_str(), is_websocket_upgrade).then(
-            || {
-                req.get_header_str(header::ACCEPT_ENCODING)
-                    .and_then(normalized_main_accept_encoding)
-            },
-        );
-    let user_agent = req
-        .get_header_str_lossy(header::USER_AGENT)
-        .map(std::borrow::Cow::into_owned);
-
+    let method = req.get_method().clone();
     let mut req = req;
-    apply_profile_request_headers(
-        &mut req,
-        &original_host,
-        user_agent.as_deref(),
-        normalized_ae,
-    );
+    apply_profile_request_headers(&mut req, &original_host, method.as_str());
     Ok(req.send(MAIN_BACKEND)?)
 }
 
@@ -1888,16 +1866,19 @@ mod tests {
     }
 
     impl PassthroughHeaderTarget for http::Request<()> {
+        fn header_values(&self, name: HeaderName) -> impl Iterator<Item = &HeaderValue> {
+            self.headers().get_all(name).into_iter()
+        }
+
+        fn remove_header_by_name(&mut self, name: &'static str) {
+            self.headers_mut().remove(name);
+        }
+
         fn overwrite_header(&mut self, name: &'static str, value: &str) {
             self.headers_mut().insert(
                 http::header::HeaderName::from_static(name),
                 http::header::HeaderValue::from_str(value).unwrap(),
             );
-        }
-
-        fn remove_header_by_name(&mut self, name: &'static str) {
-            self.headers_mut()
-                .remove(http::header::HeaderName::from_static(name));
         }
     }
 
@@ -4214,82 +4195,50 @@ mod tests {
     }
 
     #[test]
-    fn test_passthrough_main_backend_overwrites_spoofed_client_class_and_normalizes_ae() {
-        for (ua, spoofed, incoming_ae, expected_class, expected_ae) in [
+    fn test_passthrough_main_backend_overwrites_client_class_and_normalizes_encoding() {
+        for (ua, encodings, expected_class, expected_encoding) in [
             (
-                Some("Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36"),
-                "search",
-                Some("gzip, deflate, br, zstd"),
+                Some("Mozilla/5.0 Chrome/131.0.0.0"),
+                &["gzip, deflate", "br"][..],
                 "browser",
                 Some("br, gzip"),
             ),
-            (
-                Some("Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"),
-                "social",
-                Some("gzip, deflate"),
-                "search",
-                Some("gzip"),
-            ),
+            (Some("Googlebot/2.1"), &["gzip"][..], "search", Some("gzip")),
             (
                 Some("Twitterbot/1.0"),
-                "browser",
-                Some("identity"),
+                &["br;q=0", "identity"][..],
                 "social",
                 None,
             ),
-            (None, "search", Some("br"), "browser", Some("br")),
+            (None, &[][..], "browser", None),
         ] {
             let mut builder = http::Request::builder()
-                .uri("https://divine.video/video/abc")
-                .header(header::HOST, "divine.video")
-                .header("X-Divine-Client-Class", spoofed)
-                .header("X-Divine-Client-Class", "spoofed-duplicate");
-            if let Some(ua_val) = ua {
-                builder = builder.header(header::USER_AGENT, ua_val);
+                .header(CLIENT_CLASS_HEADER, "untrusted")
+                .header(CLIENT_CLASS_HEADER, "duplicate");
+            if let Some(ua) = ua {
+                builder = builder.header(header::USER_AGENT, ua);
             }
-            if let Some(ae_val) = incoming_ae {
-                builder = builder.header(header::ACCEPT_ENCODING, ae_val);
+            for encoding in encodings {
+                builder = builder.header(header::ACCEPT_ENCODING, *encoding);
             }
             let mut req = builder.body(()).unwrap();
-
-            let cache_mode = passthrough_cache_mode(
-                "divine.video",
-                "GET",
-                "/video/abc",
-                false,
-                false,
-                MAIN_BACKEND,
-            );
-            let normalized_ae = accept_encoding_policy(
-                cache_mode,
-                MAIN_BACKEND,
-                "divine.video",
-                "GET",
-                "/video/abc",
-            )
-            .map(|policy| {
-                req.headers()
-                    .get(header::ACCEPT_ENCODING)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|value| policy.normalize(value))
-            });
             let headers = passthrough_headers(MAIN_BACKEND, "divine.video", "https");
 
-            apply_passthrough_request_headers(&mut req, MAIN_BACKEND, headers, ua, normalized_ae);
-
-            let classes: Vec<_> = req
-                .headers()
-                .get_all(CLIENT_CLASS_HEADER)
-                .iter()
-                .map(|v| v.to_str().unwrap())
-                .collect();
-            assert_eq!(classes, vec![expected_class]);
-            assert_eq!(
-                req.headers()
-                    .get(header::ACCEPT_ENCODING)
-                    .map(|v| v.to_str().unwrap()),
-                expected_ae
+            apply_passthrough_request_headers(
+                &mut req,
+                MAIN_BACKEND,
+                headers,
+                Some(AcceptEncodingPolicy::PreserveBrAndGzip),
             );
+
+            let classes: Vec<_> = req.headers().get_all(CLIENT_CLASS_HEADER).iter().collect();
+            assert_eq!(classes, vec![expected_class]);
+            let encodings: Vec<_> = req
+                .headers()
+                .get_all(header::ACCEPT_ENCODING)
+                .iter()
+                .collect();
+            assert_eq!(encodings, expected_encoding.into_iter().collect::<Vec<_>>());
             assert_eq!(req.headers().get(header::HOST).unwrap(), MAIN_BACKEND_HOST);
             assert_eq!(
                 req.headers().get("x-original-host").unwrap(),
@@ -4299,48 +4248,17 @@ mod tests {
     }
 
     #[test]
-    fn test_passthrough_main_backend_pass_route_overwrites_client_class_without_rewriting_ae() {
+    fn test_passthrough_main_backend_pass_route_overwrites_client_class_without_rewriting_encoding()
+    {
         let mut req = http::Request::builder()
-            .uri("https://divine.video/.well-known/apple-app-site-association")
-            .header(header::HOST, "divine.video")
             .header(header::USER_AGENT, "Mozilla/5.0 Chrome/131.0.0.0")
             .header(header::ACCEPT_ENCODING, "gzip, deflate, br, zstd")
-            .header("X-Divine-Client-Class", "social")
+            .header(CLIENT_CLASS_HEADER, "social")
             .body(())
             .unwrap();
-
-        let cache_mode = passthrough_cache_mode(
-            "divine.video",
-            "GET",
-            "/.well-known/apple-app-site-association",
-            false,
-            false,
-            MAIN_BACKEND,
-        );
-        assert_eq!(cache_mode, PassthroughCacheMode::Pass);
-        let normalized_ae = accept_encoding_policy(
-            cache_mode,
-            MAIN_BACKEND,
-            "divine.video",
-            "GET",
-            "/.well-known/apple-app-site-association",
-        )
-        .map(|policy| {
-            req.headers()
-                .get(header::ACCEPT_ENCODING)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|value| policy.normalize(value))
-        });
-        assert_eq!(normalized_ae, None);
         let headers = passthrough_headers(MAIN_BACKEND, "divine.video", "https");
 
-        apply_passthrough_request_headers(
-            &mut req,
-            MAIN_BACKEND,
-            headers,
-            Some("Mozilla/5.0 Chrome/131.0.0.0"),
-            normalized_ae,
-        );
+        apply_passthrough_request_headers(&mut req, MAIN_BACKEND, headers, None);
 
         assert_eq!(req.headers().get(CLIENT_CLASS_HEADER).unwrap(), "browser");
         assert_eq!(
@@ -4352,88 +4270,63 @@ mod tests {
     #[test]
     fn test_passthrough_non_main_backend_does_not_stamp_client_class() {
         let mut req = http::Request::builder()
-            .uri("https://api.divine.video/api/videos")
-            .header(header::HOST, "api.divine.video")
-            .header(header::ACCEPT_ENCODING, "gzip, deflate, br, zstd")
+            .header(header::ACCEPT_ENCODING, "x-gzip")
             .body(())
             .unwrap();
-
-        let cache_mode = passthrough_cache_mode(
-            "api.divine.video",
-            "GET",
-            "/api/videos",
-            false,
-            false,
-            FUNNELCAKE_API_BACKEND,
-        );
-        let normalized_ae = accept_encoding_policy(
-            cache_mode,
-            FUNNELCAKE_API_BACKEND,
-            "api.divine.video",
-            "GET",
-            "/api/videos",
-        )
-        .map(|policy| {
-            req.headers()
-                .get(header::ACCEPT_ENCODING)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|value| policy.normalize(value))
-        });
         let headers = passthrough_headers(FUNNELCAKE_API_BACKEND, "api.divine.video", "https");
 
         apply_passthrough_request_headers(
             &mut req,
             FUNNELCAKE_API_BACKEND,
             headers,
-            None,
-            normalized_ae,
+            Some(AcceptEncodingPolicy::PreferSingle),
         );
 
-        assert!(req.headers().get(CLIENT_CLASS_HEADER).is_none());
-        assert_eq!(req.headers().get(header::ACCEPT_ENCODING).unwrap(), "br");
+        assert!(!req.headers().contains_key(CLIENT_CLASS_HEADER));
+        assert_eq!(req.headers().get(header::ACCEPT_ENCODING).unwrap(), "gzip");
     }
 
     #[test]
-    fn test_profile_headers_overwrite_spoofed_client_class_and_normalize_ae() {
+    fn test_profile_headers_overwrite_client_class_and_normalize_encoding() {
         let mut req = http::Request::builder()
-            .uri("https://alice.divine.video/")
-            .header(header::HOST, "alice.divine.video")
             .header(header::USER_AGENT, "Slackbot-LinkExpanding 1.0")
-            .header(header::ACCEPT_ENCODING, "gzip, deflate, br, zstd")
-            .header("X-Divine-Client-Class", "browser")
-            .header("X-Divine-Client-Class", "search")
+            .header(header::ACCEPT_ENCODING, "gzip, deflate")
+            .header(header::ACCEPT_ENCODING, "br")
+            .header(CLIENT_CLASS_HEADER, "browser")
+            .header(CLIENT_CLASS_HEADER, "search")
             .body(())
             .unwrap();
 
-        let normalized_ae = should_normalize_profile_accept_encoding("GET", false).then(|| {
-            req.headers()
-                .get(header::ACCEPT_ENCODING)
-                .and_then(|v| v.to_str().ok())
-                .and_then(normalized_main_accept_encoding)
-        });
+        apply_profile_request_headers(&mut req, "alice.divine.video", "GET");
 
-        apply_profile_request_headers(
-            &mut req,
-            "alice.divine.video",
-            Some("Slackbot-LinkExpanding 1.0"),
-            normalized_ae,
-        );
-
-        let classes: Vec<_> = req
-            .headers()
-            .get_all(CLIENT_CLASS_HEADER)
-            .iter()
-            .map(|v| v.to_str().unwrap())
-            .collect();
+        let classes: Vec<_> = req.headers().get_all(CLIENT_CLASS_HEADER).iter().collect();
         assert_eq!(classes, vec!["social"]);
-        assert_eq!(
-            req.headers().get(header::ACCEPT_ENCODING).unwrap(),
-            "br, gzip"
-        );
+        let encodings: Vec<_> = req
+            .headers()
+            .get_all(header::ACCEPT_ENCODING)
+            .iter()
+            .collect();
+        assert_eq!(encodings, vec!["br, gzip"]);
         assert_eq!(req.headers().get(header::HOST).unwrap(), MAIN_BACKEND_HOST);
         assert_eq!(
             req.headers().get("x-original-host").unwrap(),
             "alice.divine.video"
+        );
+    }
+
+    #[test]
+    fn test_profile_preserves_encoding_for_websocket_upgrades() {
+        let mut req = http::Request::builder()
+            .header(header::UPGRADE, "other/1, WebSocket")
+            .header(header::ACCEPT_ENCODING, "gzip, deflate, br")
+            .body(())
+            .unwrap();
+
+        apply_profile_request_headers(&mut req, "alice.divine.video", "GET");
+
+        assert_eq!(
+            req.headers().get(header::ACCEPT_ENCODING).unwrap(),
+            "gzip, deflate, br"
         );
     }
 
