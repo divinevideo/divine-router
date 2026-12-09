@@ -409,15 +409,26 @@ struct Nip05Response {
 
 const ALT_SVC_H3: &str = r#"h3=":443"; ma=86400"#;
 
-/// Advertise Fastly's HTTP/3 (QUIC) endpoint (`x.sni`, TLS v1.3 + 0-RTT) on
-/// HTTPS responses. Unlike Fastly VCL (`h3.alt_svc()`), Fastly Compute does
-/// not emit `Alt-Svc` automatically, so browsers otherwise stay on HTTP/2.
+/// Return the `Alt-Svc` header value to attach to an HTTPS response, if any.
+/// Unlike Fastly VCL (`h3.alt_svc()`), Fastly Compute does not emit `Alt-Svc`
+/// automatically, so browsers otherwise stay on HTTP/2 even on `x.sni` (HTTP/3).
+fn http3_alt_svc_header(
+    status: StatusCode,
+    has_alt_svc: bool,
+    is_https: bool,
+) -> Option<&'static str> {
+    if is_https && status != StatusCode::SWITCHING_PROTOCOLS && !has_alt_svc {
+        Some(ALT_SVC_H3)
+    } else {
+        None
+    }
+}
+
 fn attach_http3_alt_svc(mut resp: Response, is_https: bool) -> Response {
-    if is_https
-        && resp.get_status() != StatusCode::SWITCHING_PROTOCOLS
-        && !resp.contains_header("alt-svc")
+    if let Some(value) =
+        http3_alt_svc_header(resp.get_status(), resp.contains_header("alt-svc"), is_https)
     {
-        resp.set_header("alt-svc", ALT_SVC_H3);
+        resp.set_header("alt-svc", value);
     }
     resp
 }
@@ -4427,20 +4438,16 @@ mod tests {
     }
 
     #[test]
-    fn attach_http3_alt_svc_advertises_h3_on_https_responses() {
-        let resp = attach_http3_alt_svc(Response::from_status(StatusCode::OK), true);
-        assert_eq!(resp.get_header_str("alt-svc"), Some(ALT_SVC_H3));
-
-        let http_resp = attach_http3_alt_svc(Response::from_status(StatusCode::OK), false);
-        assert_eq!(http_resp.get_header_str("alt-svc"), None);
-
-        let ws_resp =
-            attach_http3_alt_svc(Response::from_status(StatusCode::SWITCHING_PROTOCOLS), true);
-        assert_eq!(ws_resp.get_header_str("alt-svc"), None);
-
-        let mut custom = Response::from_status(StatusCode::OK);
-        custom.set_header("alt-svc", "clear");
-        let preserved = attach_http3_alt_svc(custom, true);
-        assert_eq!(preserved.get_header_str("alt-svc"), Some("clear"));
+    fn http3_alt_svc_header_advertises_h3_on_https_responses() {
+        assert_eq!(
+            http3_alt_svc_header(StatusCode::OK, false, true),
+            Some(ALT_SVC_H3)
+        );
+        assert_eq!(http3_alt_svc_header(StatusCode::OK, false, false), None);
+        assert_eq!(
+            http3_alt_svc_header(StatusCode::SWITCHING_PROTOCOLS, false, true),
+            None
+        );
+        assert_eq!(http3_alt_svc_header(StatusCode::OK, true, true), None);
     }
 }
