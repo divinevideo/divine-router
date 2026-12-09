@@ -742,14 +742,14 @@ fn apply_passthrough_request_headers(
 fn apply_profile_request_headers(
     req: &mut impl PassthroughHeaderTarget,
     original_host: &str,
+    scheme: &str,
     method: &str,
 ) {
-    if should_normalize_profile_accept_encoding(method, is_websocket_upgrade(req)) {
-        apply_normalized_accept_encoding(req, AcceptEncodingPolicy::PreserveBrAndGzip);
-    }
-    req.overwrite_header("host", MAIN_BACKEND_HOST);
-    req.overwrite_header("x-original-host", original_host);
-    apply_client_class_header(req);
+    let encoding_policy =
+        should_normalize_profile_accept_encoding(method, is_websocket_upgrade(req))
+            .then_some(AcceptEncodingPolicy::PreserveBrAndGzip);
+    let headers = passthrough_headers(MAIN_BACKEND, original_host, scheme);
+    apply_passthrough_request_headers(req, MAIN_BACKEND, headers, encoding_policy);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1722,8 +1722,13 @@ fn serve_profile(_username: &str, _data: &UsernameData, req: Request) -> Result<
     // HTML and serving it directly.
     let original_host = req.get_header_str("host").unwrap_or("").to_string();
     let method = req.get_method().clone();
+    let scheme = if req.get_url().scheme() == "http" {
+        "http"
+    } else {
+        "https"
+    };
     let mut req = req;
-    apply_profile_request_headers(&mut req, &original_host, method.as_str());
+    apply_profile_request_headers(&mut req, &original_host, scheme, method.as_str());
     Ok(req.send(MAIN_BACKEND)?)
 }
 
@@ -4294,10 +4299,12 @@ mod tests {
             .header(header::ACCEPT_ENCODING, "br")
             .header(CLIENT_CLASS_HEADER, "browser")
             .header(CLIENT_CLASS_HEADER, "search")
+            .header("x-forwarded-host", "example.test")
+            .header("x-forwarded-proto", "http")
             .body(())
             .unwrap();
 
-        apply_profile_request_headers(&mut req, "alice.divine.video", "GET");
+        apply_profile_request_headers(&mut req, "alice.divine.video", "https", "GET");
 
         let classes: Vec<_> = req.headers().get_all(CLIENT_CLASS_HEADER).iter().collect();
         assert_eq!(classes, vec!["social"]);
@@ -4312,6 +4319,11 @@ mod tests {
             req.headers().get("x-original-host").unwrap(),
             "alice.divine.video"
         );
+        assert_eq!(
+            req.headers().get("x-forwarded-host").unwrap(),
+            "alice.divine.video"
+        );
+        assert_eq!(req.headers().get("x-forwarded-proto").unwrap(), "https");
     }
 
     #[test]
@@ -4322,7 +4334,7 @@ mod tests {
             .body(())
             .unwrap();
 
-        apply_profile_request_headers(&mut req, "alice.divine.video", "GET");
+        apply_profile_request_headers(&mut req, "alice.divine.video", "https", "GET");
 
         assert_eq!(
             req.headers().get(header::ACCEPT_ENCODING).unwrap(),
