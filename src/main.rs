@@ -407,8 +407,29 @@ struct Nip05Response {
     relays: Option<std::collections::HashMap<String, Vec<String>>>,
 }
 
+const ALT_SVC_H3: &str = r#"h3=":443"; ma=86400"#;
+
+/// Advertise Fastly's HTTP/3 (QUIC) endpoint (`x.sni`, TLS v1.3 + 0-RTT) on
+/// HTTPS responses. Unlike Fastly VCL (`h3.alt_svc()`), Fastly Compute does
+/// not emit `Alt-Svc` automatically, so browsers otherwise stay on HTTP/2.
+fn attach_http3_alt_svc(mut resp: Response, is_https: bool) -> Response {
+    if is_https
+        && resp.get_status() != StatusCode::SWITCHING_PROTOCOLS
+        && !resp.contains_header("alt-svc")
+    {
+        resp.set_header("alt-svc", ALT_SVC_H3);
+    }
+    resp
+}
+
 #[fastly::main]
 fn main(req: Request) -> Result<Response, Error> {
+    let is_https = req.get_url().scheme().eq_ignore_ascii_case("https");
+    let resp = route_request(req)?;
+    Ok(attach_http3_alt_svc(resp, is_https))
+}
+
+fn route_request(req: Request) -> Result<Response, Error> {
     let host = req.get_header_str("host").unwrap_or("").to_string();
     let path = req.get_path().to_string();
 
@@ -4403,5 +4424,23 @@ mod tests {
             req.headers().get("x-original-host").unwrap(),
             "alice.divine.video"
         );
+    }
+
+    #[test]
+    fn attach_http3_alt_svc_advertises_h3_on_https_responses() {
+        let resp = attach_http3_alt_svc(Response::from_status(StatusCode::OK), true);
+        assert_eq!(resp.get_header_str("alt-svc"), Some(ALT_SVC_H3));
+
+        let http_resp = attach_http3_alt_svc(Response::from_status(StatusCode::OK), false);
+        assert_eq!(http_resp.get_header_str("alt-svc"), None);
+
+        let ws_resp =
+            attach_http3_alt_svc(Response::from_status(StatusCode::SWITCHING_PROTOCOLS), true);
+        assert_eq!(ws_resp.get_header_str("alt-svc"), None);
+
+        let mut custom = Response::from_status(StatusCode::OK);
+        custom.set_header("alt-svc", "clear");
+        let preserved = attach_http3_alt_svc(custom, true);
+        assert_eq!(preserved.get_header_str("alt-svc"), Some("clear"));
     }
 }
