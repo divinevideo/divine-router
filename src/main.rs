@@ -410,27 +410,34 @@ struct Nip05Response {
     relays: Option<std::collections::HashMap<String, Vec<String>>>,
 }
 
+const HTTP3_HOST: &str = "divine.video";
 const ALT_SVC_H3: &str = r#"h3=":443"; ma=86400"#;
 
-/// Return the `Alt-Svc` header value to attach to an HTTPS response, if any.
+fn supports_http3(url: &Url) -> bool {
+    url.scheme() == "https" && url.host_str() == Some(HTTP3_HOST)
+}
+
+/// Advertise the HTTP/3 listener verified for the apex TLS configuration.
 /// Unlike Fastly VCL (`h3.alt_svc()`), Fastly Compute does not emit `Alt-Svc`
 /// automatically, so browsers otherwise stay on HTTP/2 even on `x.sni` (HTTP/3).
 fn http3_alt_svc_header(
     status: StatusCode,
     has_alt_svc: bool,
-    is_https: bool,
+    supports_http3: bool,
 ) -> Option<&'static str> {
-    if is_https && status != StatusCode::SWITCHING_PROTOCOLS && !has_alt_svc {
+    if supports_http3 && status != StatusCode::SWITCHING_PROTOCOLS && !has_alt_svc {
         Some(ALT_SVC_H3)
     } else {
         None
     }
 }
 
-fn attach_http3_alt_svc(mut resp: Response, is_https: bool) -> Response {
-    if let Some(value) =
-        http3_alt_svc_header(resp.get_status(), resp.contains_header("alt-svc"), is_https)
-    {
+fn attach_http3_alt_svc(mut resp: Response, supports_http3: bool) -> Response {
+    if let Some(value) = http3_alt_svc_header(
+        resp.get_status(),
+        resp.contains_header("alt-svc"),
+        supports_http3,
+    ) {
         resp.set_header("alt-svc", value);
     }
     resp
@@ -438,9 +445,9 @@ fn attach_http3_alt_svc(mut resp: Response, is_https: bool) -> Response {
 
 #[fastly::main]
 fn main(req: Request) -> Result<Response, Error> {
-    let is_https = req.get_url().scheme().eq_ignore_ascii_case("https");
+    let supports_http3 = supports_http3(req.get_url());
     let resp = route_request(req)?;
-    Ok(attach_http3_alt_svc(resp, is_https))
+    Ok(attach_http3_alt_svc(resp, supports_http3))
 }
 
 fn route_request(req: Request) -> Result<Response, Error> {
@@ -4420,16 +4427,30 @@ mod tests {
     }
 
     #[test]
-    fn http3_alt_svc_header_advertises_h3_on_https_responses() {
+    fn http3_alt_svc_header_advertises_h3_on_the_https_apex() {
+        let apex = Url::parse("https://divine.video/").unwrap();
         assert_eq!(
-            http3_alt_svc_header(StatusCode::OK, false, true),
+            http3_alt_svc_header(StatusCode::OK, false, supports_http3(&apex)),
             Some(ALT_SVC_H3)
         );
-        assert_eq!(http3_alt_svc_header(StatusCode::OK, false, false), None);
         assert_eq!(
-            http3_alt_svc_header(StatusCode::SWITCHING_PROTOCOLS, false, true),
+            http3_alt_svc_header(
+                StatusCode::SWITCHING_PROTOCOLS,
+                false,
+                supports_http3(&apex)
+            ),
             None
         );
-        assert_eq!(http3_alt_svc_header(StatusCode::OK, true, true), None);
+        assert_eq!(
+            http3_alt_svc_header(StatusCode::OK, true, supports_http3(&apex)),
+            None
+        );
+        for url in ["http://divine.video/", "https://api.divine.video/"] {
+            let url = Url::parse(url).unwrap();
+            assert_eq!(
+                http3_alt_svc_header(StatusCode::OK, false, supports_http3(&url)),
+                None
+            );
+        }
     }
 }
