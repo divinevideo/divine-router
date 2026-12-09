@@ -974,10 +974,9 @@ enum AcceptEncodingPolicy {
     /// Collapse to a single best coding (`br` > `gzip` > absent) for origins
     /// that support both brotli and gzip on every cacheable endpoint.
     PreferSingle,
-    /// Collapse to the canonical subset of `{br, gzip}` (`br, gzip`, `br`,
-    /// `gzip`, or absent) for `MAIN_BACKEND` (`divine-web`), whose static
-    /// asset publisher serves pre-compressed `br`/`gzip` while edge-templated
-    /// HTML compresses dynamically with `CompressionStream('gzip')`.
+    /// Keep the offered `br` and `gzip` codings in canonical form while
+    /// preserving their relative preference. Static assets can use either
+    /// coding, and edge-templated HTML can use gzip.
     PreserveBrAndGzip,
 }
 
@@ -1042,53 +1041,43 @@ fn profile_accept_encoding_policy(
 /// Quality values are parsed rather than substring-matched. `br;q=0` is an
 /// explicit refusal, and treating it as an offer would serve brotli to a
 /// client that asked us not to.
-fn parse_accepted_encodings(header: &str) -> (bool, bool) {
-    let mut accepts_any = false;
-    let mut accepts_brotli = false;
-    let mut accepts_gzip = false;
-    let mut refuses_brotli = false;
-    let mut refuses_gzip = false;
+fn parse_accepted_encodings(header: &str) -> (f32, f32) {
+    let mut wildcard = 0.0;
+    let mut brotli: Option<f32> = None;
+    let mut gzip: Option<f32> = None;
 
     for token in header.split(',') {
         let mut parts = token.split(';');
         let coding = parts.next().unwrap_or("").trim();
-        let refused = parts.any(|param| {
-            let param = param.trim();
-            param
-                .split_once('=')
-                .filter(|(name, _)| name.trim().eq_ignore_ascii_case("q"))
-                .map(|(_, q)| q.trim().parse::<f32>().map(|q| q <= 0.0).unwrap_or(false))
-                .unwrap_or(false)
-        });
+        let quality = parts
+            .filter_map(|param| {
+                let (name, value) = param.split_once('=')?;
+                if !name.trim().eq_ignore_ascii_case("q") {
+                    return None;
+                }
+                value.trim().parse::<f32>().ok().filter(|q| q.is_finite())
+            })
+            .reduce(f32::min)
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0);
 
         if coding.eq_ignore_ascii_case("br") {
-            if refused {
-                refuses_brotli = true;
-            } else {
-                accepts_brotli = true;
-            }
+            brotli = Some(brotli.unwrap_or(0.0).max(quality));
         } else if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
-            if refused {
-                refuses_gzip = true;
-            } else {
-                accepts_gzip = true;
-            }
+            gzip = Some(gzip.unwrap_or(0.0).max(quality));
         } else if coding == "*" {
-            accepts_any = !refused;
+            wildcard = quality;
         }
     }
 
-    (
-        accepts_brotli || (accepts_any && !refuses_brotli),
-        accepts_gzip || (accepts_any && !refuses_gzip),
-    )
+    (brotli.unwrap_or(wildcard), gzip.unwrap_or(wildcard))
 }
 
 fn normalized_accept_encoding(header: &str) -> Option<&'static str> {
-    let (can_brotli, can_gzip) = parse_accepted_encodings(header);
-    if can_brotli {
+    let (brotli, gzip) = parse_accepted_encodings(header);
+    if brotli > 0.0 {
         Some("br")
-    } else if can_gzip {
+    } else if gzip > 0.0 {
         Some("gzip")
     } else {
         None
@@ -1096,7 +1085,10 @@ fn normalized_accept_encoding(header: &str) -> Option<&'static str> {
 }
 
 fn normalized_main_accept_encoding(header: &str) -> Option<&'static str> {
-    match parse_accepted_encodings(header) {
+    let (brotli, gzip) = parse_accepted_encodings(header);
+    match (brotli > 0.0, gzip > 0.0) {
+        (true, true) if brotli > gzip => Some("br, gzip;q=0.5"),
+        (true, true) if gzip > brotli => Some("gzip, br;q=0.5"),
         (true, true) => Some("br, gzip"),
         (true, false) => Some("br"),
         (false, true) => Some("gzip"),
@@ -3594,6 +3586,23 @@ mod tests {
                 "header {header} should drop Accept-Encoding"
             );
         }
+    }
+
+    #[test]
+    fn test_web_encoding_preserves_preference_with_both_codings_available() {
+        assert_eq!(
+            normalized_main_accept_encoding("x-gzip;q=0.9, br;q=0.1"),
+            Some("gzip, br;q=0.5")
+        );
+        assert_eq!(
+            normalized_main_accept_encoding("br, *;q=0.4"),
+            Some("br, gzip;q=0.5")
+        );
+        assert_eq!(
+            normalized_main_accept_encoding("gzip;q=0.8, br;q=0.8"),
+            Some("br, gzip")
+        );
+        assert_eq!(normalized_accept_encoding("gzip, br;q=0.1"), Some("br"));
     }
 
     #[test]
