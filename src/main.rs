@@ -775,6 +775,14 @@ fn use_client_class_cache_variants(
     Ok(())
 }
 
+fn configure_web_cache_variants(req: &mut Request) {
+    // Viceroy passes requests to the origin without an HTTP cache and rejects
+    // after-send hooks. Keep local routing usable with ordinary passthrough.
+    if std::env::var("FASTLY_HOSTNAME").as_deref() != Ok("localhost") {
+        req.set_after_send(use_client_class_cache_variants);
+    }
+}
+
 fn apply_profile_request_headers(
     req: &mut impl PassthroughHeaderTarget,
     original_host: &str,
@@ -1450,7 +1458,7 @@ fn passthrough(req: Request, backend: &str, original_host: &str) -> Result<Respo
                 honors_origin_stale_if_error,
             } => {
                 if backend == MAIN_BACKEND {
-                    req.set_after_send(use_client_class_cache_variants);
+                    configure_web_cache_variants(&mut req);
                 } else if should_register_cache_hook(
                     fallback_ttl_secs,
                     honors_origin_stale_if_error,
@@ -1772,7 +1780,7 @@ fn serve_profile(_username: &str, _data: &UsernameData, req: Request) -> Result<
     };
     let mut req = req;
     if encoding_policy.is_some() {
-        req.set_after_send(use_client_class_cache_variants);
+        configure_web_cache_variants(&mut req);
     }
     apply_profile_request_headers(&mut req, &original_host, scheme, encoding_policy);
     Ok(req.send(MAIN_BACKEND)?)
