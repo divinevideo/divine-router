@@ -35,8 +35,9 @@ const BLOCKED_SCRAPER_BODY: &str = "Forbidden\n";
 const BLOCKED_SCRAPER_CACHE_CONTROL: &str = "private, no-store";
 const CLIENT_CLASS_HEADER: &str = "x-divine-client-class";
 
-/// Search engine user-agent substrings kept in sync with `SEARCH_CRAWLERS` in
-/// `divine-web/compute-js/src/searchCrawler.js`.
+/// Search engine user-agent substrings used for the router's client class.
+/// Update the fallback list in `divine-web/compute-js/src/searchCrawler.js`
+/// when changing the search classification.
 const SEARCH_CRAWLER_PATTERNS: &[&str] = &[
     "googlebot",
     "bingbot",
@@ -46,8 +47,9 @@ const SEARCH_CRAWLER_PATTERNS: &[&str] = &[
     "applebot",
 ];
 
-/// Social/unfurler user-agent substrings kept in sync with `crawlerPatterns` in
-/// `divine-web/compute-js/src/index.js`.
+/// Social preview user-agent substrings used for the router's client class.
+/// Update the fallback list in `divine-web/compute-js/src/index.js` when
+/// changing the social classification.
 const SOCIAL_CRAWLER_PATTERNS: &[&str] = &[
     "facebookexternalhit",
     "twitterbot",
@@ -61,7 +63,8 @@ const SOCIAL_CRAWLER_PATTERNS: &[&str] = &[
     "quora link preview",
     "showyoubot",
     "outbrain",
-    "pinterest",
+    "pinterestbot",
+    "pinterest/0.",
     "vkshare",
     "w3c_validator",
     "facebot",
@@ -4111,6 +4114,8 @@ mod tests {
         for ua in [
             None,
             Some(""),
+            Some("Mozilla/5.0 Mobile Safari/537.36 [Pinterest/Android]"),
+            Some("Mozilla/5.0 Mobile Safari/604.1 [Pinterest/iOS]"),
             Some(
                 "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             ),
