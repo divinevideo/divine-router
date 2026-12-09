@@ -2,7 +2,7 @@
 // ABOUTME: Routes username.divine.video to profiles, passes through system subdomains
 
 use fastly::http::request::SendErrorCause;
-use fastly::http::{HeaderName, HeaderValue, StatusCode, Url, header};
+use fastly::http::{CandidateResponse, HeaderName, HeaderValue, StatusCode, Url, header};
 use fastly::kv_store::KVStore;
 use fastly::{Error, Request, Response};
 use serde::{Deserialize, Serialize};
@@ -739,15 +739,38 @@ fn apply_passthrough_request_headers(
     apply_passthrough_headers(req, headers);
 }
 
+fn web_cache_vary<'a>(vary: impl Iterator<Item = &'a str>) -> Option<Vec<HeaderName>> {
+    let mut headers = vary
+        .map(str::parse::<HeaderName>)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    if headers.contains(&HeaderName::from_static(CLIENT_CLASS_HEADER))
+        && headers.contains(&header::USER_AGENT)
+        && !headers.iter().any(|name| name.as_str() == "*")
+    {
+        headers.retain(|name| name != header::USER_AGENT);
+        return Some(headers);
+    }
+    None
+}
+
+fn use_client_class_cache_variants(
+    candidate: &mut CandidateResponse,
+) -> Result<(), SendErrorCause> {
+    // The web origin opts in by varying on the router-stamped class. Change
+    // only Fastly's cache rule so user agents still distinguish downstream copies.
+    if let Some(vary) = web_cache_vary(candidate.get_vary()) {
+        candidate.set_vary(&vary);
+    }
+    Ok(())
+}
+
 fn apply_profile_request_headers(
     req: &mut impl PassthroughHeaderTarget,
     original_host: &str,
     scheme: &str,
-    method: &str,
+    encoding_policy: Option<AcceptEncodingPolicy>,
 ) {
-    let encoding_policy =
-        should_normalize_profile_accept_encoding(method, is_websocket_upgrade(req))
-            .then_some(AcceptEncodingPolicy::PreserveBrAndGzip);
     let headers = passthrough_headers(MAIN_BACKEND, original_host, scheme);
     apply_passthrough_request_headers(req, MAIN_BACKEND, headers, encoding_policy);
 }
@@ -976,9 +999,13 @@ fn accept_encoding_policy(
     None
 }
 
-fn should_normalize_profile_accept_encoding(method: &str, is_websocket_upgrade: bool) -> bool {
-    !is_websocket_upgrade
-        && (method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD"))
+fn profile_accept_encoding_policy(
+    method: &str,
+    is_websocket_upgrade: bool,
+) -> Option<AcceptEncodingPolicy> {
+    (!is_websocket_upgrade
+        && (method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD")))
+    .then_some(AcceptEncodingPolicy::PreserveBrAndGzip)
 }
 
 /// Fastly keys a cached object on the request header, and the API and web
@@ -1412,7 +1439,12 @@ fn passthrough(req: Request, backend: &str, original_host: &str) -> Result<Respo
                 fallback_ttl_secs,
                 honors_origin_stale_if_error,
             } => {
-                if should_register_cache_hook(fallback_ttl_secs, honors_origin_stale_if_error) {
+                if backend == MAIN_BACKEND {
+                    req.set_after_send(use_client_class_cache_variants);
+                } else if should_register_cache_hook(
+                    fallback_ttl_secs,
+                    honors_origin_stale_if_error,
+                ) {
                     req.set_after_send(move |candidate| {
                         match candidate_cache_action(
                             honors_origin_stale_if_error,
@@ -1721,14 +1753,18 @@ fn serve_profile(_username: &str, _data: &UsernameData, req: Request) -> Result<
     // subdomain profiles by injecting window.__DIVINE_USER__ into the SPA
     // HTML and serving it directly.
     let original_host = req.get_header_str("host").unwrap_or("").to_string();
-    let method = req.get_method().clone();
+    let encoding_policy =
+        profile_accept_encoding_policy(req.get_method_str(), is_websocket_upgrade(&req));
     let scheme = if req.get_url().scheme() == "http" {
         "http"
     } else {
         "https"
     };
     let mut req = req;
-    apply_profile_request_headers(&mut req, &original_host, scheme, method.as_str());
+    if encoding_policy.is_some() {
+        req.set_after_send(use_client_class_cache_variants);
+    }
+    apply_profile_request_headers(&mut req, &original_host, scheme, encoding_policy);
     Ok(req.send(MAIN_BACKEND)?)
 }
 
@@ -3475,12 +3511,15 @@ mod tests {
 
     #[test]
     fn test_profile_accept_encoding_normalization_only_applies_to_cacheable_reads() {
-        assert!(should_normalize_profile_accept_encoding("GET", false));
-        assert!(should_normalize_profile_accept_encoding("HEAD", false));
-        assert!(should_normalize_profile_accept_encoding("get", false));
-        assert!(!should_normalize_profile_accept_encoding("GET", true));
-        assert!(!should_normalize_profile_accept_encoding("POST", false));
-        assert!(!should_normalize_profile_accept_encoding("OPTIONS", false));
+        for method in ["GET", "HEAD", "get"] {
+            assert_eq!(
+                profile_accept_encoding_policy(method, false),
+                Some(AcceptEncodingPolicy::PreserveBrAndGzip)
+            );
+        }
+        assert_eq!(profile_accept_encoding_policy("GET", true), None);
+        assert_eq!(profile_accept_encoding_policy("POST", false), None);
+        assert_eq!(profile_accept_encoding_policy("OPTIONS", false), None);
     }
 
     #[test]
@@ -4304,7 +4343,8 @@ mod tests {
             .body(())
             .unwrap();
 
-        apply_profile_request_headers(&mut req, "alice.divine.video", "https", "GET");
+        let policy = profile_accept_encoding_policy("GET", is_websocket_upgrade(&req));
+        apply_profile_request_headers(&mut req, "alice.divine.video", "https", policy);
 
         let classes: Vec<_> = req.headers().get_all(CLIENT_CLASS_HEADER).iter().collect();
         assert_eq!(classes, vec!["social"]);
@@ -4334,12 +4374,44 @@ mod tests {
             .body(())
             .unwrap();
 
-        apply_profile_request_headers(&mut req, "alice.divine.video", "https", "GET");
+        let policy = profile_accept_encoding_policy("GET", is_websocket_upgrade(&req));
+        apply_profile_request_headers(&mut req, "alice.divine.video", "https", policy);
 
         assert_eq!(
             req.headers().get(header::ACCEPT_ENCODING).unwrap(),
             "gzip, deflate, br"
         );
+    }
+
+    #[test]
+    fn web_cache_vary_keeps_origin_variants_except_user_agent_when_origin_opts_in() {
+        let paired_origin = [
+            "X-Original-Host",
+            "X-Forwarded-Host",
+            "X-Divine-Client-Class",
+            "User-Agent",
+            "Accept-Encoding",
+        ];
+        let vary = web_cache_vary(paired_origin.into_iter()).unwrap();
+        assert_eq!(
+            vary,
+            [
+                "x-original-host",
+                "x-forwarded-host",
+                CLIENT_CLASS_HEADER,
+                "accept-encoding"
+            ]
+            .map(HeaderName::from_static)
+        );
+
+        for vary in [
+            &["user-agent", "accept-encoding"][..],
+            &[CLIENT_CLASS_HEADER, "accept-encoding"][..],
+            &[CLIENT_CLASS_HEADER, "user-agent", "*"][..],
+            &[][..],
+        ] {
+            assert_eq!(web_cache_vary(vary.iter().copied()), None);
+        }
     }
 
     #[test]
