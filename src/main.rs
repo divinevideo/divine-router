@@ -2,7 +2,7 @@
 // ABOUTME: Routes username.divine.video to profiles, passes through system subdomains
 
 use fastly::http::request::SendErrorCause;
-use fastly::http::{StatusCode, Url, header};
+use fastly::http::{CandidateResponse, HeaderName, HeaderValue, StatusCode, Url, header};
 use fastly::kv_store::KVStore;
 use fastly::{Error, Request, Response};
 use serde::{Deserialize, Serialize};
@@ -33,6 +33,90 @@ const RETIRED_SYSTEM_BODY: &str = "Gone\n";
 const BLOCKED_SCRAPER_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 const BLOCKED_SCRAPER_BODY: &str = "Forbidden\n";
 const BLOCKED_SCRAPER_CACHE_CONTROL: &str = "private, no-store";
+const CLIENT_CLASS_HEADER: &str = "x-divine-client-class";
+
+/// Search engine user-agent substrings used for the router's client class.
+/// Update the fallback list in `divine-web/compute-js/src/searchCrawler.js`
+/// when changing the search classification.
+const SEARCH_CRAWLER_PATTERNS: &[&str] = &[
+    "googlebot",
+    "bingbot",
+    "yandexbot",
+    "duckduckbot",
+    "baiduspider",
+    "applebot",
+];
+
+/// Social preview user-agent substrings used for the router's client class.
+/// Update the fallback list in `divine-web/compute-js/src/index.js` when
+/// changing the social classification.
+const SOCIAL_CRAWLER_PATTERNS: &[&str] = &[
+    "facebookexternalhit",
+    "twitterbot",
+    "linkedinbot",
+    "slackbot",
+    "discordbot",
+    "telegrambot",
+    "whatsapp",
+    "signal",
+    "embedly",
+    "quora link preview",
+    "showyoubot",
+    "outbrain",
+    "pinterestbot",
+    "pinterest/0.",
+    "vkshare",
+    "w3c_validator",
+    "facebot",
+    "ia_archiver",
+];
+
+/// Coarse client classification stamped on `X-Divine-Client-Class` for
+/// `MAIN_BACKEND` (`divine-web`) so responses can `Vary: X-Divine-Client-Class`
+/// instead of fragmenting Fastly's cache on arbitrary `User-Agent` strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClientClass {
+    Browser,
+    Search,
+    Social,
+}
+
+impl ClientClass {
+    fn as_str(self) -> &'static str {
+        match self {
+            ClientClass::Browser => "browser",
+            ClientClass::Search => "search",
+            ClientClass::Social => "social",
+        }
+    }
+}
+
+/// Classify an incoming `User-Agent` into `search`, `social`, or `browser`
+/// using the same case-insensitive substring matching and precedence as
+/// `divine-web`: search engines take precedence over social unfurlers so
+/// search crawlers receive full edge-rendered pages where configured.
+fn classify_client_class(user_agent: Option<&str>) -> ClientClass {
+    let Some(ua) = user_agent else {
+        return ClientClass::Browser;
+    };
+    if ua.is_empty() {
+        return ClientClass::Browser;
+    }
+    let normalized = ua.to_ascii_lowercase();
+    if SEARCH_CRAWLER_PATTERNS
+        .iter()
+        .any(|pattern| normalized.contains(pattern))
+    {
+        ClientClass::Search
+    } else if SOCIAL_CRAWLER_PATTERNS
+        .iter()
+        .any(|pattern| normalized.contains(pattern))
+    {
+        ClientClass::Social
+    } else {
+        ClientClass::Browser
+    }
+}
 
 /// Known AI training and aggressive SEO scraper user-agent tokens blocked at
 /// this router before forwarding to a backend.
@@ -326,8 +410,47 @@ struct Nip05Response {
     relays: Option<std::collections::HashMap<String, Vec<String>>>,
 }
 
+const HTTP3_HOST: &str = "divine.video";
+const ALT_SVC_H3: &str = r#"h3=":443"; ma=86400"#;
+
+fn supports_http3(url: &Url) -> bool {
+    url.scheme() == "https" && url.host_str() == Some(HTTP3_HOST)
+}
+
+/// Advertise the HTTP/3 listener verified for the apex TLS configuration.
+/// Unlike Fastly VCL (`h3.alt_svc()`), Fastly Compute does not emit `Alt-Svc`
+/// automatically, so browsers otherwise stay on HTTP/2 even on `x.sni` (HTTP/3).
+fn http3_alt_svc_header(
+    status: StatusCode,
+    has_alt_svc: bool,
+    supports_http3: bool,
+) -> Option<&'static str> {
+    if supports_http3 && status != StatusCode::SWITCHING_PROTOCOLS && !has_alt_svc {
+        Some(ALT_SVC_H3)
+    } else {
+        None
+    }
+}
+
+fn attach_http3_alt_svc(mut resp: Response, supports_http3: bool) -> Response {
+    if let Some(value) = http3_alt_svc_header(
+        resp.get_status(),
+        resp.contains_header("alt-svc"),
+        supports_http3,
+    ) {
+        resp.set_header("alt-svc", value);
+    }
+    resp
+}
+
 #[fastly::main]
 fn main(req: Request) -> Result<Response, Error> {
+    let supports_http3 = supports_http3(req.get_url());
+    let resp = route_request(req)?;
+    Ok(attach_http3_alt_svc(resp, supports_http3))
+}
+
+fn route_request(req: Request) -> Result<Response, Error> {
     let host = req.get_header_str("host").unwrap_or("").to_string();
     let path = req.get_path().to_string();
 
@@ -549,12 +672,22 @@ fn passthrough_headers<'a>(
 }
 
 trait PassthroughHeaderTarget {
+    fn header_values(&self, name: HeaderName) -> impl Iterator<Item = &HeaderValue>;
     fn overwrite_header(&mut self, name: &'static str, value: &str);
+    fn remove_header_by_name(&mut self, name: &'static str);
 }
 
 impl PassthroughHeaderTarget for Request {
+    fn header_values(&self, name: HeaderName) -> impl Iterator<Item = &HeaderValue> {
+        self.get_header_all(name)
+    }
+
     fn overwrite_header(&mut self, name: &'static str, value: &str) {
         self.set_header(name, value);
+    }
+
+    fn remove_header_by_name(&mut self, name: &'static str) {
+        self.remove_header(name);
     }
 }
 
@@ -566,6 +699,98 @@ fn apply_passthrough_headers(
     req.overwrite_header("x-original-host", headers.original_host);
     req.overwrite_header("x-forwarded-host", headers.forwarded_host);
     req.overwrite_header("x-forwarded-proto", headers.forwarded_proto);
+}
+
+fn is_websocket_upgrade(req: &impl PassthroughHeaderTarget) -> bool {
+    req.header_values(header::UPGRADE)
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|protocol| protocol.trim().eq_ignore_ascii_case("websocket"))
+}
+
+fn apply_client_class_header(req: &mut impl PassthroughHeaderTarget) {
+    let user_agent = req
+        .header_values(header::USER_AGENT)
+        .next()
+        .map(|value| String::from_utf8_lossy(value.as_bytes()));
+    let client_class = classify_client_class(user_agent.as_deref());
+    req.overwrite_header(CLIENT_CLASS_HEADER, client_class.as_str());
+}
+
+fn apply_normalized_accept_encoding(
+    req: &mut impl PassthroughHeaderTarget,
+    policy: AcceptEncodingPolicy,
+) {
+    let normalized = {
+        let values: Vec<_> = req
+            .header_values(header::ACCEPT_ENCODING)
+            .map(|value| String::from_utf8_lossy(value.as_bytes()))
+            .collect();
+        policy.normalize(&values.join(","))
+    };
+    match normalized {
+        Some(encoding) => req.overwrite_header("accept-encoding", encoding),
+        None => req.remove_header_by_name("accept-encoding"),
+    }
+}
+
+fn apply_passthrough_request_headers(
+    req: &mut impl PassthroughHeaderTarget,
+    backend: &str,
+    headers: PassthroughHeaders<'_>,
+    encoding_policy: Option<AcceptEncodingPolicy>,
+) {
+    if let Some(policy) = encoding_policy {
+        apply_normalized_accept_encoding(req, policy);
+    }
+    if backend == MAIN_BACKEND {
+        apply_client_class_header(req);
+    }
+    apply_passthrough_headers(req, headers);
+}
+
+fn web_cache_vary<'a>(vary: impl Iterator<Item = &'a str>) -> Option<Vec<HeaderName>> {
+    let mut headers = vary
+        .map(str::parse::<HeaderName>)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    if headers.contains(&HeaderName::from_static(CLIENT_CLASS_HEADER))
+        && headers.contains(&header::USER_AGENT)
+        && !headers.iter().any(|name| name.as_str() == "*")
+    {
+        headers.retain(|name| name != header::USER_AGENT);
+        return Some(headers);
+    }
+    None
+}
+
+fn use_client_class_cache_variants(
+    candidate: &mut CandidateResponse,
+) -> Result<(), SendErrorCause> {
+    // The web origin opts in by varying on the router-stamped class. Change
+    // only Fastly's cache rule so user agents still distinguish downstream copies.
+    if let Some(vary) = web_cache_vary(candidate.get_vary()) {
+        candidate.set_vary(&vary);
+    }
+    Ok(())
+}
+
+fn configure_web_cache_variants(req: &mut Request) {
+    // Viceroy passes requests to the origin without an HTTP cache and rejects
+    // after-send hooks. Keep local routing usable with ordinary passthrough.
+    if std::env::var("FASTLY_HOSTNAME").as_deref() != Ok("localhost") {
+        req.set_after_send(use_client_class_cache_variants);
+    }
+}
+
+fn apply_profile_request_headers(
+    req: &mut impl PassthroughHeaderTarget,
+    original_host: &str,
+    scheme: &str,
+    encoding_policy: Option<AcceptEncodingPolicy>,
+) {
+    let headers = passthrough_headers(MAIN_BACKEND, original_host, scheme);
+    apply_passthrough_request_headers(req, MAIN_BACKEND, headers, encoding_policy);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -744,30 +969,71 @@ fn passthrough_cache_mode(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcceptEncodingPolicy {
+    /// Collapse to a single best coding (`br` > `gzip` > absent) for origins
+    /// that support both brotli and gzip on every cacheable endpoint.
+    PreferSingle,
+    /// Keep the offered `br` and `gzip` codings in canonical form while
+    /// preserving their relative preference. Static assets can use either
+    /// coding, and edge-templated HTML can use gzip.
+    PreserveBrAndGzip,
+}
+
+impl AcceptEncodingPolicy {
+    fn normalize(self, header: &str) -> Option<&'static str> {
+        match self {
+            AcceptEncodingPolicy::PreferSingle => normalized_accept_encoding(header),
+            AcceptEncodingPolicy::PreserveBrAndGzip => normalized_main_accept_encoding(header),
+        }
+    }
+}
+
 /// Only normalize where the origin currently varies on `Accept-Encoding`.
 /// A `pass` request is never stored, so rewriting its `Accept-Encoding` would
 /// change what the client receives while collapsing nothing.
-fn should_normalize_accept_encoding(
+fn accept_encoding_policy(
     cache_mode: PassthroughCacheMode,
     backend: &str,
     host: &str,
+    method: &str,
     path: &str,
-) -> bool {
-    matches!(cache_mode, PassthroughCacheMode::Cacheable { .. })
-        && backend == FUNNELCAKE_API_BACKEND
+) -> Option<AcceptEncodingPolicy> {
+    if !matches!(cache_mode, PassthroughCacheMode::Cacheable { .. }) {
+        return None;
+    }
+    if backend == FUNNELCAKE_API_BACKEND
         && matches!(classify_host(host), HostType::System(ref subdomain) if subdomain == "api")
         && path.starts_with("/api/")
+    {
+        return Some(AcceptEncodingPolicy::PreferSingle);
+    }
+    if backend == MAIN_BACKEND
+        && (method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD"))
+    {
+        return Some(AcceptEncodingPolicy::PreserveBrAndGzip);
+    }
+    None
 }
 
-/// Fastly keys a cached object on the request header, and the API sends
-/// `Vary: Accept-Encoding`, so without this every distinct header *string*
-/// becomes its own object for byte-identical content. Measured against
+fn profile_accept_encoding_policy(
+    method: &str,
+    is_websocket_upgrade: bool,
+) -> Option<AcceptEncodingPolicy> {
+    (!is_websocket_upgrade
+        && (method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD")))
+    .then_some(AcceptEncodingPolicy::PreserveBrAndGzip)
+}
+
+/// Fastly keys a cached object on the request header, and the API and web
+/// origins send `Vary: Accept-Encoding`, so without this every distinct header
+/// *string* becomes its own object for byte-identical content. Measured against
 /// production on 2026-08-17, one warmed URL: `gzip` HIT, then
 /// `gzip, deflate` MISS, `gzip, deflate, br` MISS, `br, gzip` MISS,
 /// `gzip, deflate, br, zstd` MISS, `identity` MISS. Clients differ freely
 /// here — Chrome sends `gzip, deflate, br, zstd`, Dart's http package sends
 /// `gzip` — so one URL fragments across many objects, each filled from the
-/// slow ClickHouse origin independently.
+/// origin independently.
 ///
 /// Brotli is preferred where offered: a 50-video category page measures
 /// 1,820,406 bytes identity, 257,497 gzip, 116,821 brotli.
@@ -775,48 +1041,58 @@ fn should_normalize_accept_encoding(
 /// Quality values are parsed rather than substring-matched. `br;q=0` is an
 /// explicit refusal, and treating it as an offer would serve brotli to a
 /// client that asked us not to.
-fn normalized_accept_encoding(header: &str) -> Option<&'static str> {
-    let mut accepts_any = false;
-    let mut accepts_brotli = false;
-    let mut accepts_gzip = false;
-    let mut refuses_brotli = false;
-    let mut refuses_gzip = false;
+fn parse_accepted_encodings(header: &str) -> (f32, f32) {
+    let mut wildcard = 0.0;
+    let mut brotli: Option<f32> = None;
+    let mut gzip: Option<f32> = None;
 
     for token in header.split(',') {
         let mut parts = token.split(';');
         let coding = parts.next().unwrap_or("").trim();
-        let refused = parts.any(|param| {
-            let param = param.trim();
-            param
-                .split_once('=')
-                .filter(|(name, _)| name.trim().eq_ignore_ascii_case("q"))
-                .map(|(_, q)| q.trim().parse::<f32>().map(|q| q <= 0.0).unwrap_or(false))
-                .unwrap_or(false)
-        });
+        let quality = parts
+            .filter_map(|param| {
+                let (name, value) = param.split_once('=')?;
+                if !name.trim().eq_ignore_ascii_case("q") {
+                    return None;
+                }
+                value.trim().parse::<f32>().ok().filter(|q| q.is_finite())
+            })
+            .reduce(f32::min)
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0);
 
         if coding.eq_ignore_ascii_case("br") {
-            if refused {
-                refuses_brotli = true;
-            } else {
-                accepts_brotli = true;
-            }
-        } else if coding.eq_ignore_ascii_case("gzip") {
-            if refused {
-                refuses_gzip = true;
-            } else {
-                accepts_gzip = true;
-            }
+            brotli = Some(brotli.unwrap_or(0.0).max(quality));
+        } else if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+            gzip = Some(gzip.unwrap_or(0.0).max(quality));
         } else if coding == "*" {
-            accepts_any = !refused;
+            wildcard = quality;
         }
     }
 
-    if accepts_brotli || (accepts_any && !refuses_brotli) {
+    (brotli.unwrap_or(wildcard), gzip.unwrap_or(wildcard))
+}
+
+fn normalized_accept_encoding(header: &str) -> Option<&'static str> {
+    let (brotli, gzip) = parse_accepted_encodings(header);
+    if brotli > 0.0 {
         Some("br")
-    } else if accepts_gzip || (accepts_any && !refuses_gzip) {
+    } else if gzip > 0.0 {
         Some("gzip")
     } else {
         None
+    }
+}
+
+fn normalized_main_accept_encoding(header: &str) -> Option<&'static str> {
+    let (brotli, gzip) = parse_accepted_encodings(header);
+    match (brotli > 0.0, gzip > 0.0) {
+        (true, true) if brotli > gzip => Some("br, gzip;q=0.5"),
+        (true, true) if gzip > brotli => Some("gzip, br;q=0.5"),
+        (true, true) => Some("br, gzip"),
+        (true, false) => Some("br"),
+        (false, true) => Some("gzip"),
+        (false, false) => None,
     }
 }
 
@@ -1114,10 +1390,7 @@ fn passthrough(req: Request, backend: &str, original_host: &str) -> Result<Respo
     };
     let headers = passthrough_headers(backend, original_host, request_scheme);
     let has_authorization = req.contains_header(header::AUTHORIZATION);
-    let is_websocket_upgrade = req
-        .get_header_str(header::UPGRADE)
-        .map(|value| value.eq_ignore_ascii_case("websocket"))
-        .unwrap_or(false);
+    let is_websocket_upgrade = is_websocket_upgrade(&req);
     let tv_request = if backend == FUNNELCAKE_API_BACKEND
         && matches!(classify_host(original_host), HostType::System(ref subdomain) if subdomain == "api")
         && req.get_method_str().eq_ignore_ascii_case("GET")
@@ -1176,7 +1449,12 @@ fn passthrough(req: Request, backend: &str, original_host: &str) -> Result<Respo
                 fallback_ttl_secs,
                 honors_origin_stale_if_error,
             } => {
-                if should_register_cache_hook(fallback_ttl_secs, honors_origin_stale_if_error) {
+                if backend == MAIN_BACKEND {
+                    configure_web_cache_variants(&mut req);
+                } else if should_register_cache_hook(
+                    fallback_ttl_secs,
+                    honors_origin_stale_if_error,
+                ) {
                     req.set_after_send(move |candidate| {
                         match candidate_cache_action(
                             honors_origin_stale_if_error,
@@ -1202,19 +1480,14 @@ fn passthrough(req: Request, backend: &str, original_host: &str) -> Result<Respo
         }
     }
 
-    if should_normalize_accept_encoding(cache_mode, backend, original_host, &path) {
-        let normalized = req
-            .get_header_str(header::ACCEPT_ENCODING)
-            .and_then(normalized_accept_encoding);
-        match normalized {
-            Some(encoding) => req.set_header(header::ACCEPT_ENCODING, encoding),
-            None => {
-                req.remove_header(header::ACCEPT_ENCODING);
-            }
-        }
-    }
-
-    apply_passthrough_headers(&mut req, headers);
+    let encoding_policy = accept_encoding_policy(
+        cache_mode,
+        backend,
+        original_host,
+        req.get_method_str(),
+        &path,
+    );
+    apply_passthrough_request_headers(&mut req, backend, headers, encoding_policy);
     let mut response = match req.send(backend) {
         Ok(response) => response,
         Err(error) if strict_tv => {
@@ -1485,14 +1758,23 @@ fn try_kv_lookup(kv_store: &KVStore, key: &str) -> Option<UsernameData> {
 }
 
 fn serve_profile(_username: &str, _data: &UsernameData, req: Request) -> Result<Response, Error> {
-    // Forward to divine-web backend with X-Original-Host header.
-    // The divine-web edge worker handles subdomain profiles by injecting
-    // window.__DIVINE_USER__ into the SPA HTML and serving it directly.
+    // Forward to divine-web backend with X-Original-Host and trusted
+    // X-Divine-Client-Class headers. The divine-web edge worker handles
+    // subdomain profiles by injecting window.__DIVINE_USER__ into the SPA
+    // HTML and serving it directly.
     let original_host = req.get_header_str("host").unwrap_or("").to_string();
-
+    let encoding_policy =
+        profile_accept_encoding_policy(req.get_method_str(), is_websocket_upgrade(&req));
+    let scheme = if req.get_url().scheme() == "http" {
+        "http"
+    } else {
+        "https"
+    };
     let mut req = req;
-    req.set_header(header::HOST, MAIN_BACKEND_HOST);
-    req.set_header("X-Original-Host", &original_host);
+    if encoding_policy.is_some() {
+        configure_web_cache_variants(&mut req);
+    }
+    apply_profile_request_headers(&mut req, &original_host, scheme, encoding_policy);
     Ok(req.send(MAIN_BACKEND)?)
 }
 
@@ -1635,6 +1917,14 @@ mod tests {
     }
 
     impl PassthroughHeaderTarget for http::Request<()> {
+        fn header_values(&self, name: HeaderName) -> impl Iterator<Item = &HeaderValue> {
+            self.headers().get_all(name).into_iter()
+        }
+
+        fn remove_header_by_name(&mut self, name: &'static str) {
+            self.headers_mut().remove(name);
+        }
+
         fn overwrite_header(&mut self, name: &'static str, value: &str) {
             self.headers_mut().insert(
                 http::header::HeaderName::from_static(name),
@@ -3126,49 +3416,193 @@ mod tests {
     /// stored. The rewrite only earns its correctness cost where it buys a
     /// cache hit.
     #[test]
-    fn test_accept_encoding_is_normalized_only_for_cacheable_funnelcake_api_requests() {
-        assert!(should_normalize_accept_encoding(
-            PassthroughCacheMode::Cacheable {
-                fallback_ttl_secs: Some(30),
-                honors_origin_stale_if_error: false,
-            },
-            FUNNELCAKE_API_BACKEND,
-            "api.divine.video",
-            "/api/videos"
-        ));
-        assert!(!should_normalize_accept_encoding(
-            PassthroughCacheMode::Pass,
-            FUNNELCAKE_API_BACKEND,
-            "api.divine.video",
-            "/api/videos"
-        ));
-        assert!(!should_normalize_accept_encoding(
-            PassthroughCacheMode::Cacheable {
-                fallback_ttl_secs: None,
-                honors_origin_stale_if_error: false,
-            },
-            MAIN_BACKEND,
-            "www.divine.video",
-            "/"
-        ));
-        assert!(!should_normalize_accept_encoding(
-            PassthroughCacheMode::Cacheable {
-                fallback_ttl_secs: None,
-                honors_origin_stale_if_error: false,
-            },
-            FUNNELCAKE_API_BACKEND,
-            "relay.divine.video",
-            "/api/videos"
-        ));
-        assert!(!should_normalize_accept_encoding(
-            PassthroughCacheMode::Cacheable {
-                fallback_ttl_secs: None,
-                honors_origin_stale_if_error: false,
-            },
-            FUNNELCAKE_API_BACKEND,
-            "api.divine.video",
-            "/feed/global.xml"
-        ));
+    fn test_accept_encoding_policy_selects_cacheable_api_and_main_requests() {
+        assert_eq!(
+            accept_encoding_policy(
+                PassthroughCacheMode::Cacheable {
+                    fallback_ttl_secs: Some(30),
+                    honors_origin_stale_if_error: false,
+                },
+                FUNNELCAKE_API_BACKEND,
+                "api.divine.video",
+                "GET",
+                "/api/videos"
+            ),
+            Some(AcceptEncodingPolicy::PreferSingle)
+        );
+        assert_eq!(
+            accept_encoding_policy(
+                PassthroughCacheMode::Pass,
+                FUNNELCAKE_API_BACKEND,
+                "api.divine.video",
+                "GET",
+                "/api/videos"
+            ),
+            None
+        );
+        for (host, method, path) in [
+            ("divine.video", "GET", "/"),
+            ("divine.video", "HEAD", "/video/abc"),
+            ("www.divine.video", "GET", "/"),
+            ("divine.video", "GET", "/assets/index-abc.js"),
+        ] {
+            assert_eq!(
+                accept_encoding_policy(
+                    PassthroughCacheMode::Cacheable {
+                        fallback_ttl_secs: None,
+                        honors_origin_stale_if_error: false,
+                    },
+                    MAIN_BACKEND,
+                    host,
+                    method,
+                    path
+                ),
+                Some(AcceptEncodingPolicy::PreserveBrAndGzip),
+                "{method} {host}{path} should normalize Accept-Encoding for MAIN_BACKEND"
+            );
+        }
+        for (cache_mode, method, path) in [
+            (
+                PassthroughCacheMode::Pass,
+                "GET",
+                "/.well-known/assetlinks.json",
+            ),
+            (PassthroughCacheMode::Pass, "POST", "/api/report"),
+            (
+                PassthroughCacheMode::Cacheable {
+                    fallback_ttl_secs: None,
+                    honors_origin_stale_if_error: false,
+                },
+                "POST",
+                "/submit",
+            ),
+            (
+                PassthroughCacheMode::Cacheable {
+                    fallback_ttl_secs: None,
+                    honors_origin_stale_if_error: false,
+                },
+                "OPTIONS",
+                "/",
+            ),
+        ] {
+            assert_eq!(
+                accept_encoding_policy(cache_mode, MAIN_BACKEND, "divine.video", method, path),
+                None,
+                "{method} {path} should not normalize Accept-Encoding"
+            );
+        }
+        assert_eq!(
+            accept_encoding_policy(
+                PassthroughCacheMode::Cacheable {
+                    fallback_ttl_secs: None,
+                    honors_origin_stale_if_error: false,
+                },
+                FUNNELCAKE_API_BACKEND,
+                "relay.divine.video",
+                "GET",
+                "/api/videos"
+            ),
+            None
+        );
+        assert_eq!(
+            accept_encoding_policy(
+                PassthroughCacheMode::Cacheable {
+                    fallback_ttl_secs: None,
+                    honors_origin_stale_if_error: false,
+                },
+                FUNNELCAKE_API_BACKEND,
+                "api.divine.video",
+                "GET",
+                "/feed/global.xml"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn test_profile_accept_encoding_normalization_only_applies_to_cacheable_reads() {
+        for method in ["GET", "HEAD", "get"] {
+            assert_eq!(
+                profile_accept_encoding_policy(method, false),
+                Some(AcceptEncodingPolicy::PreserveBrAndGzip)
+            );
+        }
+        assert_eq!(profile_accept_encoding_policy("GET", true), None);
+        assert_eq!(profile_accept_encoding_policy("POST", false), None);
+        assert_eq!(profile_accept_encoding_policy("OPTIONS", false), None);
+    }
+
+    #[test]
+    fn test_normalize_main_accept_encoding_preserves_br_and_gzip_together() {
+        for header in [
+            "gzip, deflate, br, zstd",
+            "gzip, deflate, br",
+            "br, gzip",
+            "gzip, br",
+            "x-gzip, br",
+            "BR, GZIP, deflate",
+            "*",
+        ] {
+            assert_eq!(
+                normalized_main_accept_encoding(header),
+                Some("br, gzip"),
+                "header {header} should collapse to 'br, gzip' for MAIN_BACKEND"
+            );
+        }
+        for header in ["br", "BR", "gzip;q=0, br", "gzip;q=0, *"] {
+            assert_eq!(
+                normalized_main_accept_encoding(header),
+                Some("br"),
+                "header {header} should collapse to 'br'"
+            );
+        }
+        for header in [
+            "gzip",
+            "x-gzip",
+            "gzip, deflate",
+            "deflate, gzip",
+            "gzip;q=1.0",
+            "br;q=0, gzip",
+            "br;q=0, *",
+            "*;q=0, gzip",
+        ] {
+            assert_eq!(
+                normalized_main_accept_encoding(header),
+                Some("gzip"),
+                "header {header} should collapse to 'gzip'"
+            );
+        }
+        for header in [
+            "identity",
+            "deflate",
+            "zstd",
+            "",
+            "br;q=0, gzip;q=0",
+            "br;q=0, gzip;q=0, *",
+        ] {
+            assert_eq!(
+                normalized_main_accept_encoding(header),
+                None,
+                "header {header} should drop Accept-Encoding"
+            );
+        }
+    }
+
+    #[test]
+    fn test_web_encoding_preserves_preference_with_both_codings_available() {
+        assert_eq!(
+            normalized_main_accept_encoding("x-gzip;q=0.9, br;q=0.1"),
+            Some("gzip, br;q=0.5")
+        );
+        assert_eq!(
+            normalized_main_accept_encoding("br, *;q=0.4"),
+            Some("br, gzip;q=0.5")
+        );
+        assert_eq!(
+            normalized_main_accept_encoding("gzip;q=0.8, br;q=0.8"),
+            Some("br, gzip")
+        );
+        assert_eq!(normalized_accept_encoding("gzip, br;q=0.1"), Some("br"));
     }
 
     #[test]
@@ -3697,5 +4131,343 @@ mod tests {
             );
         }
         assert_eq!(BLOCKED_SCRAPER_CACHE_CONTROL, "private, no-store");
+    }
+
+    #[test]
+    fn test_classify_client_class_browsers_apps_and_missing_ua() {
+        for ua in [
+            None,
+            Some(""),
+            Some("Mozilla/5.0 Mobile Safari/537.36 [Pinterest/Android]"),
+            Some("Mozilla/5.0 Mobile Safari/604.1 [Pinterest/iOS]"),
+            Some(
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            ),
+            Some(
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+            ),
+            Some("Mozilla/5.0 (X11; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0"),
+            Some(
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1",
+            ),
+            Some(
+                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+            ),
+            Some("curl/8.7.1"),
+            Some("Dart/3.5 (dart:io)"),
+            Some("Mozilla/5.0 (compatible; GoogleOther)"),
+        ] {
+            assert_eq!(
+                classify_client_class(ua),
+                ClientClass::Browser,
+                "expected browser class for UA: {ua:?}"
+            );
+            assert_eq!(classify_client_class(ua).as_str(), "browser");
+        }
+    }
+
+    #[test]
+    fn test_classify_client_class_search_crawlers() {
+        for ua in [
+            "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+            "Googlebot-Video/1.0",
+            "Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)",
+            "Mozilla/5.0 (compatible; YandexBot/3.0; +http://yandex.com/bots)",
+            "DuckDuckBot/1.0; (+http://duckduckgo.com/duckduckbot.html)",
+            "Mozilla/5.0 (compatible; Baiduspider/2.0; +http://www.baidu.com/search/spider.html)",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/13.1.1 Safari/605.1.15 (Applebot/0.1)",
+            "GOOGLEBOT/2.1",
+        ] {
+            assert_eq!(
+                classify_client_class(Some(ua)),
+                ClientClass::Search,
+                "expected search class for UA: {ua}"
+            );
+            assert_eq!(classify_client_class(Some(ua)).as_str(), "search");
+        }
+    }
+
+    #[test]
+    fn test_classify_client_class_social_unfurlers() {
+        for ua in [
+            "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)",
+            "Twitterbot/1.0",
+            "LinkedInBot/1.0 (compatible; Mozilla/5.0; Apache-HttpClient +http://www.linkedin.com)",
+            "Slackbot-LinkExpanding 1.0 (+https://api.slack.com/robots)",
+            "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)",
+            "TelegramBot (like TwitterBot)",
+            "WhatsApp/2.23.20.0",
+            "Signal-Desktop/7.0.0",
+            "Mozilla/5.0 (compatible; Embedly/0.2; +http://support.embed.ly/)",
+            "Mozilla/5.0 (compatible; Quora Link Preview/1.0)",
+            "ShowYouBot (http://showyou.com/crawler)",
+            "Outbrain",
+            "Pinterest/0.2 (+https://www.pinterest.com/bot.html)",
+            "Mozilla/5.0 (compatible; Pinterestbot/1.0; +https://www.pinterest.com/bot.html)",
+            "vkShare",
+            "W3C_Validator/1.3",
+            "Facebot",
+            "ia_archiver",
+        ] {
+            assert_eq!(
+                classify_client_class(Some(ua)),
+                ClientClass::Social,
+                "expected social class for UA: {ua}"
+            );
+            assert_eq!(classify_client_class(Some(ua)).as_str(), "social");
+        }
+    }
+
+    #[test]
+    fn test_classify_client_class_search_takes_precedence_over_social() {
+        for ua in [
+            "Googlebot/2.1 Twitterbot/1.0",
+            "Mozilla/5.0 (compatible; bingbot/2.0; facebookexternalhit/1.1)",
+            "Applebot/0.1 Slackbot-LinkExpanding",
+        ] {
+            assert_eq!(
+                classify_client_class(Some(ua)),
+                ClientClass::Search,
+                "search crawler must take precedence over social unfurler for UA: {ua}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_client_class_pattern_lists_are_lowercase_disjoint_and_self_matching() {
+        let mut seen = HashSet::new();
+        for pattern in SEARCH_CRAWLER_PATTERNS {
+            assert_eq!(
+                *pattern,
+                pattern.to_ascii_lowercase(),
+                "SEARCH_CRAWLER_PATTERNS entry must be lowercase ASCII: {pattern}"
+            );
+            assert!(seen.insert(*pattern), "duplicate pattern: {pattern}");
+            assert_eq!(
+                classify_client_class(Some(pattern)),
+                ClientClass::Search,
+                "search pattern should classify as search: {pattern}"
+            );
+        }
+        for pattern in SOCIAL_CRAWLER_PATTERNS {
+            assert_eq!(
+                *pattern,
+                pattern.to_ascii_lowercase(),
+                "SOCIAL_CRAWLER_PATTERNS entry must be lowercase ASCII: {pattern}"
+            );
+            assert!(
+                seen.insert(*pattern),
+                "duplicate or overlapping pattern: {pattern}"
+            );
+            assert_eq!(
+                classify_client_class(Some(pattern)),
+                ClientClass::Social,
+                "social pattern should classify as social: {pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_passthrough_main_backend_overwrites_client_class_and_normalizes_encoding() {
+        for (ua, encodings, expected_class, expected_encoding) in [
+            (
+                Some("Mozilla/5.0 Chrome/131.0.0.0"),
+                &["gzip, deflate", "br"][..],
+                "browser",
+                Some("br, gzip"),
+            ),
+            (Some("Googlebot/2.1"), &["gzip"][..], "search", Some("gzip")),
+            (
+                Some("Twitterbot/1.0"),
+                &["br;q=0", "identity"][..],
+                "social",
+                None,
+            ),
+            (None, &[][..], "browser", None),
+        ] {
+            let mut builder = http::Request::builder()
+                .header(CLIENT_CLASS_HEADER, "untrusted")
+                .header(CLIENT_CLASS_HEADER, "duplicate");
+            if let Some(ua) = ua {
+                builder = builder.header(header::USER_AGENT, ua);
+            }
+            for encoding in encodings {
+                builder = builder.header(header::ACCEPT_ENCODING, *encoding);
+            }
+            let mut req = builder.body(()).unwrap();
+            let headers = passthrough_headers(MAIN_BACKEND, "divine.video", "https");
+
+            apply_passthrough_request_headers(
+                &mut req,
+                MAIN_BACKEND,
+                headers,
+                Some(AcceptEncodingPolicy::PreserveBrAndGzip),
+            );
+
+            let classes: Vec<_> = req.headers().get_all(CLIENT_CLASS_HEADER).iter().collect();
+            assert_eq!(classes, vec![expected_class]);
+            let encodings: Vec<_> = req
+                .headers()
+                .get_all(header::ACCEPT_ENCODING)
+                .iter()
+                .collect();
+            assert_eq!(encodings, expected_encoding.into_iter().collect::<Vec<_>>());
+            assert_eq!(req.headers().get(header::HOST).unwrap(), MAIN_BACKEND_HOST);
+            assert_eq!(
+                req.headers().get("x-original-host").unwrap(),
+                "divine.video"
+            );
+        }
+    }
+
+    #[test]
+    fn test_passthrough_main_backend_pass_route_overwrites_client_class_without_rewriting_encoding()
+    {
+        let mut req = http::Request::builder()
+            .header(header::USER_AGENT, "Mozilla/5.0 Chrome/131.0.0.0")
+            .header(header::ACCEPT_ENCODING, "gzip, deflate, br, zstd")
+            .header(CLIENT_CLASS_HEADER, "social")
+            .body(())
+            .unwrap();
+        let headers = passthrough_headers(MAIN_BACKEND, "divine.video", "https");
+
+        apply_passthrough_request_headers(&mut req, MAIN_BACKEND, headers, None);
+
+        assert_eq!(req.headers().get(CLIENT_CLASS_HEADER).unwrap(), "browser");
+        assert_eq!(
+            req.headers().get(header::ACCEPT_ENCODING).unwrap(),
+            "gzip, deflate, br, zstd"
+        );
+    }
+
+    #[test]
+    fn test_passthrough_non_main_backend_does_not_stamp_client_class() {
+        let mut req = http::Request::builder()
+            .header(header::ACCEPT_ENCODING, "x-gzip")
+            .body(())
+            .unwrap();
+        let headers = passthrough_headers(FUNNELCAKE_API_BACKEND, "api.divine.video", "https");
+
+        apply_passthrough_request_headers(
+            &mut req,
+            FUNNELCAKE_API_BACKEND,
+            headers,
+            Some(AcceptEncodingPolicy::PreferSingle),
+        );
+
+        assert!(!req.headers().contains_key(CLIENT_CLASS_HEADER));
+        assert_eq!(req.headers().get(header::ACCEPT_ENCODING).unwrap(), "gzip");
+    }
+
+    #[test]
+    fn test_profile_headers_overwrite_client_class_and_normalize_encoding() {
+        let mut req = http::Request::builder()
+            .header(header::USER_AGENT, "Slackbot-LinkExpanding 1.0")
+            .header(header::ACCEPT_ENCODING, "gzip, deflate")
+            .header(header::ACCEPT_ENCODING, "br")
+            .header(CLIENT_CLASS_HEADER, "browser")
+            .header(CLIENT_CLASS_HEADER, "search")
+            .header("x-forwarded-host", "example.test")
+            .header("x-forwarded-proto", "http")
+            .body(())
+            .unwrap();
+
+        let policy = profile_accept_encoding_policy("GET", is_websocket_upgrade(&req));
+        apply_profile_request_headers(&mut req, "alice.divine.video", "https", policy);
+
+        let classes: Vec<_> = req.headers().get_all(CLIENT_CLASS_HEADER).iter().collect();
+        assert_eq!(classes, vec!["social"]);
+        let encodings: Vec<_> = req
+            .headers()
+            .get_all(header::ACCEPT_ENCODING)
+            .iter()
+            .collect();
+        assert_eq!(encodings, vec!["br, gzip"]);
+        assert_eq!(req.headers().get(header::HOST).unwrap(), MAIN_BACKEND_HOST);
+        assert_eq!(
+            req.headers().get("x-original-host").unwrap(),
+            "alice.divine.video"
+        );
+        assert_eq!(
+            req.headers().get("x-forwarded-host").unwrap(),
+            "alice.divine.video"
+        );
+        assert_eq!(req.headers().get("x-forwarded-proto").unwrap(), "https");
+    }
+
+    #[test]
+    fn test_profile_preserves_encoding_for_websocket_upgrades() {
+        let mut req = http::Request::builder()
+            .header(header::UPGRADE, "other/1, WebSocket")
+            .header(header::ACCEPT_ENCODING, "gzip, deflate, br")
+            .body(())
+            .unwrap();
+
+        let policy = profile_accept_encoding_policy("GET", is_websocket_upgrade(&req));
+        apply_profile_request_headers(&mut req, "alice.divine.video", "https", policy);
+
+        assert_eq!(
+            req.headers().get(header::ACCEPT_ENCODING).unwrap(),
+            "gzip, deflate, br"
+        );
+    }
+
+    #[test]
+    fn web_cache_vary_keeps_origin_variants_except_user_agent_when_origin_opts_in() {
+        let paired_origin = [
+            "X-Original-Host",
+            "X-Forwarded-Host",
+            "X-Divine-Client-Class",
+            "User-Agent",
+            "Accept-Encoding",
+        ];
+        let vary = web_cache_vary(paired_origin.into_iter()).unwrap();
+        assert_eq!(
+            vary,
+            [
+                "x-original-host",
+                "x-forwarded-host",
+                CLIENT_CLASS_HEADER,
+                "accept-encoding"
+            ]
+            .map(HeaderName::from_static)
+        );
+
+        for vary in [
+            &["user-agent", "accept-encoding"][..],
+            &[CLIENT_CLASS_HEADER, "accept-encoding"][..],
+            &[CLIENT_CLASS_HEADER, "user-agent", "*"][..],
+            &[][..],
+        ] {
+            assert_eq!(web_cache_vary(vary.iter().copied()), None);
+        }
+    }
+
+    #[test]
+    fn http3_alt_svc_header_advertises_h3_on_the_https_apex() {
+        let apex = Url::parse("https://divine.video/").unwrap();
+        assert_eq!(
+            http3_alt_svc_header(StatusCode::OK, false, supports_http3(&apex)),
+            Some(ALT_SVC_H3)
+        );
+        assert_eq!(
+            http3_alt_svc_header(
+                StatusCode::SWITCHING_PROTOCOLS,
+                false,
+                supports_http3(&apex)
+            ),
+            None
+        );
+        assert_eq!(
+            http3_alt_svc_header(StatusCode::OK, true, supports_http3(&apex)),
+            None
+        );
+        for url in ["http://divine.video/", "https://api.divine.video/"] {
+            let url = Url::parse(url).unwrap();
+            assert_eq!(
+                http3_alt_svc_header(StatusCode::OK, false, supports_http3(&url)),
+                None
+            );
+        }
     }
 }
