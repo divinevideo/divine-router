@@ -563,9 +563,7 @@ fn is_lnurlp_path(path: &str) -> bool {
 fn is_lnurlp_route(host: &str, method: &str, path: &str) -> bool {
     let hostname = host.split(':').next().unwrap_or(host);
     hostname.eq_ignore_ascii_case(CANONICAL_LNURLP_HOST)
-        && (method.eq_ignore_ascii_case("GET")
-            || method.eq_ignore_ascii_case("HEAD")
-            || method.eq_ignore_ascii_case("OPTIONS"))
+        && (method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD"))
         && is_lnurlp_path(path)
 }
 
@@ -724,6 +722,27 @@ impl PassthroughHeaderTarget for Request {
     fn remove_header_by_name(&mut self, name: &'static str) {
         self.remove_header(name);
     }
+}
+
+impl PassthroughHeaderTarget for Response {
+    fn header_values(&self, name: HeaderName) -> impl Iterator<Item = &HeaderValue> {
+        self.get_header_all(name)
+    }
+
+    fn overwrite_header(&mut self, name: &'static str, value: &str) {
+        self.set_header(name, value);
+    }
+
+    fn remove_header_by_name(&mut self, name: &'static str) {
+        self.remove_header(name);
+    }
+}
+
+fn apply_name_server_response_cache_headers(resp: &mut impl PassthroughHeaderTarget) {
+    // Match Bunny's pass response policy so downstream caches cannot hold stale
+    // LNURL-pay discovery documents after a wallet removal or handle change.
+    resp.remove_header_by_name("surrogate-control");
+    resp.overwrite_header("cache-control", "no-store");
 }
 
 fn apply_passthrough_headers(
@@ -1560,6 +1579,8 @@ fn passthrough(req: Request, backend: &str, original_host: &str) -> Result<Respo
         response.remove_header("surrogate-control");
         response.remove_header("surrogate-key");
         response.set_header(header::CACHE_CONTROL, "private, no-store");
+    } else if backend == NAME_SERVER_BACKEND {
+        apply_name_server_response_cache_headers(&mut response);
     }
     Ok(response)
 }
@@ -1954,7 +1975,7 @@ mod tests {
     #[test]
     fn lnurlp_routes_match_only_canonical_apex_single_segment_read_methods() {
         for host in ["divine.video", "DIVINE.VIDEO", "divine.video:443"] {
-            for method in ["GET", "HEAD", "OPTIONS", "get"] {
+            for method in ["GET", "HEAD", "get", "head"] {
                 for path in [
                     "/.well-known/lnurlp/alice",
                     "/.well-known/lnurlp/Alice",
@@ -1968,7 +1989,7 @@ mod tests {
                     );
                 }
             }
-            for method in ["POST", "PUT", "PATCH", "DELETE"] {
+            for method in ["OPTIONS", "POST", "PUT", "PATCH", "DELETE"] {
                 assert!(
                     !is_lnurlp_route(host, method, "/.well-known/lnurlp/alice"),
                     "{host} {method}"
@@ -2017,7 +2038,7 @@ mod tests {
     #[test]
     fn lnurlp_backend_uses_name_server_origin_and_bypasses_cache_and_scraper_block() {
         assert_eq!(backend_host_for(NAME_SERVER_BACKEND), "names.divine.video");
-        for method in ["GET", "HEAD", "OPTIONS"] {
+        for method in ["GET", "HEAD"] {
             assert_eq!(
                 passthrough_cache_mode(
                     "divine.video",
@@ -2041,9 +2062,40 @@ mod tests {
         assert_eq!(headers.original_host, "divine.video");
         assert_eq!(headers.forwarded_host, "divine.video");
         assert_eq!(headers.forwarded_proto, "https");
+
+        let mut resp = http::Response::builder()
+            .header("cache-control", "public, max-age=60")
+            .header("surrogate-control", "max-age=60")
+            .header("access-control-allow-origin", "*")
+            .body(())
+            .unwrap();
+        apply_name_server_response_cache_headers(&mut resp);
+        assert_eq!(resp.headers().get("cache-control").unwrap(), "no-store");
+        assert!(resp.headers().get("surrogate-control").is_none());
+        assert_eq!(
+            resp.headers().get("access-control-allow-origin").unwrap(),
+            "*"
+        );
     }
 
     impl PassthroughHeaderTarget for http::Request<()> {
+        fn header_values(&self, name: HeaderName) -> impl Iterator<Item = &HeaderValue> {
+            self.headers().get_all(name).into_iter()
+        }
+
+        fn remove_header_by_name(&mut self, name: &'static str) {
+            self.headers_mut().remove(name);
+        }
+
+        fn overwrite_header(&mut self, name: &'static str, value: &str) {
+            self.headers_mut().insert(
+                http::header::HeaderName::from_static(name),
+                http::header::HeaderValue::from_str(value).unwrap(),
+            );
+        }
+    }
+
+    impl PassthroughHeaderTarget for http::Response<()> {
         fn header_values(&self, name: HeaderName) -> impl Iterator<Item = &HeaderValue> {
             self.headers().get_all(name).into_iter()
         }

@@ -26,7 +26,7 @@ published on its own as a Fastly Compute service, independent of
   subdomains for users whose ATProto state is ready.
 - **ActivityPub passthrough** — forwards `/ap`, `/ap/*`, and nodeinfo paths on the
   apex to the ActivityPub gateway.
-- **LNURL-pay passthrough** — forwards `GET`/`HEAD`/`OPTIONS /.well-known/lnurlp/<name>`
+- **LNURL-pay passthrough** — forwards `GET`/`HEAD /.well-known/lnurlp/<name>`
   on `divine.video` to `names.divine.video` (`divine-name-server`) for Lightning
   address discovery.
 - **Edge caching** — bypasses cache for `/.well-known/*`, ActivityPub, and WebSocket
@@ -39,8 +39,9 @@ Host classification happens in `classify_host`. Requests are handled in this ord
 ### Apex domains (`divine.video`, `dvines.org`)
 
 - `GET /.well-known/webfinger` — answered at the edge from the username KV.
-- `GET`/`HEAD`/`OPTIONS /.well-known/lnurlp/<name>` (on `divine.video` only, single
-  path segment) — forwarded uncached to the `name_server` backend (`names.divine.video`).
+- `GET`/`HEAD /.well-known/lnurlp/<name>` (on `divine.video` only, single
+  path segment) — forwarded uncached (`Cache-Control: no-store`) to the
+  `name_server` backend (`names.divine.video`).
 - `/ap`, `/ap/*`, `/.well-known/nodeinfo`, `/nodeinfo`, `/nodeinfo/*` — forwarded to
   the ActivityPub gateway backend.
 - Everything else — passthrough to the main site backend.

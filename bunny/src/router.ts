@@ -209,7 +209,7 @@ export function isLnurlpRoute(host: string, method: string, path: string): boole
   const upperMethod = method.toUpperCase();
   return (
     hostname === CANONICAL_LNURLP_HOST &&
-    (upperMethod === "GET" || upperMethod === "HEAD" || upperMethod === "OPTIONS") &&
+    (upperMethod === "GET" || upperMethod === "HEAD") &&
     isLnurlpPath(path)
   );
 }

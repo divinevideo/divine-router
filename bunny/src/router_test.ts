@@ -139,7 +139,7 @@ Deno.test("short link backend uses assigned origin and passes", () => {
 
 Deno.test("LNURL-pay matches only canonical divine.video apex single-segment read requests", () => {
   for (const host of ["divine.video", "DIVINE.VIDEO", "divine.video:443"]) {
-    for (const method of ["GET", "HEAD", "OPTIONS", "get"]) {
+    for (const method of ["GET", "HEAD", "get", "head"]) {
       for (
         const path of [
           "/.well-known/lnurlp/alice",
@@ -156,7 +156,7 @@ Deno.test("LNURL-pay matches only canonical divine.video apex single-segment rea
         });
       }
     }
-    for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+    for (const method of ["OPTIONS", "POST", "PUT", "PATCH", "DELETE"]) {
       assertEquals(isLnurlpRoute(host, method, "/.well-known/lnurlp/alice"), false);
       assertEquals(routeDecisionFor(host, method, "/.well-known/lnurlp/alice"), {
         kind: "Passthrough",
@@ -206,7 +206,7 @@ Deno.test("LNURL-pay matches only canonical divine.video apex single-segment rea
 
 Deno.test("LNURL-pay backend uses names.divine.video, passes uncached, and rewrites Host", async () => {
   assertEquals(backendHostFor(NAME_SERVER_BACKEND), NAME_SERVER_BACKEND_HOST);
-  for (const method of ["GET", "HEAD", "OPTIONS"]) {
+  for (const method of ["GET", "HEAD"]) {
     assertEquals(
       passthroughCacheMode(
         "divine.video",
