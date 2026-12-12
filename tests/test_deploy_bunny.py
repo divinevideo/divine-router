@@ -4,14 +4,14 @@
 import contextlib
 import importlib.util
 import io
+import re
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-_SPEC = importlib.util.spec_from_file_location(
-    "deploy_bunny", Path(__file__).resolve().parent.parent / "bunny" / "deploy_bunny.py"
-)
+_BUNNY_DIR = Path(__file__).resolve().parent.parent / "bunny"
+_SPEC = importlib.util.spec_from_file_location("deploy_bunny", _BUNNY_DIR / "deploy_bunny.py")
 deploy_bunny = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(deploy_bunny)
 
@@ -96,12 +96,6 @@ class DeployBunnyTests(unittest.TestCase):
             "*://*/api/users/*/recommendations/?*preferred_languages*",
             "*://*/api/users/*/recommendations?*seed*",
             "*://*/api/users/*/recommendations/?*seed*",
-            "*GPTBot*",
-            "*gptbot*",
-            "*ClaudeBot*",
-            "*GoogleOther*",
-            "*ChatGPT-User*",
-            "*PerplexityBot*",
         ):
             self.assertIn(route, patterns)
         header_actions = []
@@ -119,6 +113,25 @@ class DeployBunnyTests(unittest.TestCase):
         self.assertIn((5, "Cache-Control", "X-Pubkey"), header_actions)
         self.assertIn((3, "0", "User-Agent"), header_actions)
         self.assertIn((5, "Cache-Control", "User-Agent"), header_actions)
+
+    def test_scraper_bypass_patterns_cover_router_policy(self):
+        source = (_BUNNY_DIR / "src" / "router.ts").read_text(encoding="utf-8")
+        tokens = set()
+        for name in ("BLOCKED_SCRAPER_USER_AGENTS", "ASSISTANT_GUIDE_ONLY_USER_AGENTS"):
+            match = re.search(rf"const {name}: readonly string\[\] = \[(.*?)\];", source, re.S)
+            self.assertIsNotNone(match)
+            tokens.update(re.findall(r'"([a-z0-9_-]+)"', match.group(1)))
+        patterns = [
+            pattern
+            for rule in deploy_bunny.build_scraper_bypass_rules()
+            for trigger in rule["Triggers"]
+            for pattern in trigger["PatternMatches"]
+        ]
+        self.assertCountEqual(patterns, [deploy_bunny.scraper_bypass_pattern(t) for t in tokens])
+        self.assertEqual(
+            deploy_bunny.scraper_bypass_pattern("sample-bot2"),
+            "pattern:[sS][aA][mM][pP][lL][eE]%-[bB][oO][tT]2",
+        )
 
 
 if __name__ == "__main__":

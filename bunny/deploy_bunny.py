@@ -121,38 +121,35 @@ def upsert_env_vars(client: BunnyClient, script_id: int, env_vars: Dict[str, str
             )
 
 
-# Canonical and lowercase User-Agent patterns for pre-cache bypass Edge Rules so
-# blocked scrapers and assistant-guide bots bypass Bunny's cache lookup and
-# request coalescing and always hit onOriginRequest (where exact host/method/path
-# exemptions and case-insensitive matching run). Bunny glob matching is
-# case-sensitive and caps each trigger at 5 PatternMatches and each rule at 5
-# Triggers (25 patterns per Edge Rule).
-SCRAPER_BYPASS_UA_PATTERNS: List[str] = [
-    "*GPTBot*", "*gptbot*", "*ClaudeBot*", "*claudebot*", "*anthropic-ai*",
-    "*Anthropic-AI*", "*Bytespider*", "*bytespider*", "*Amazonbot*", "*amazonbot*",
-    "*meta-externalagent*", "*Meta-ExternalAgent*", "*FacebookBot*", "*facebookbot*", "*GoogleOther*",
-    "*googleother*", "*CCBot*", "*ccbot*", "*PetalBot*", "*petalbot*",
-    "*SemrushBot*", "*semrushbot*", "*AhrefsBot*", "*ahrefsbot*", "*MJ12bot*",
-    "*mj12bot*", "*DotBot*", "*dotbot*", "*DataForSeoBot*", "*dataforseobot*",
-    "*BLEXBot*", "*blexbot*", "*Diffbot*", "*diffbot*", "*Applebot-Extended*",
-    "*applebot-extended*", "*Scrapy*", "*scrapy*", "*ImagesiftBot*", "*imagesiftbot*",
-    "*YouBot*", "*youbot*", "*cohere-ai*", "*Cohere-AI*", "*cohere-training-data-crawler*",
-    "*Cohere-Training-Data-Crawler*", "*AI2Bot*", "*Ai2Bot*", "*ai2bot*", "*Timpibot*",
-    "*timpibot*", "*omgilibot*", "*Omgilibot*", "*Webzio-Extended*", "*webzio-extended*",
-    "*DeepSeekBot*", "*deepseekbot*", "*PanguBot*", "*pangubot*", "*ChatGPT-User*",
-    "*chatgpt-user*", "*OAI-SearchBot*", "*oai-searchbot*", "*Claude-Web*", "*claude-web*",
-    "*Claude-User*", "*claude-user*", "*Claude-SearchBot*", "*claude-searchbot*", "*meta-externalfetcher*",
-    "*Meta-ExternalFetcher*", "*PerplexityBot*", "*perplexitybot*",
+# Keep in sync with both User-Agent policy lists in bunny/src/router.ts.
+SCRAPER_BYPASS_UA_TOKENS = [
+    "gptbot", "claudebot", "anthropic-ai", "bytespider", "amazonbot",
+    "meta-externalagent", "facebookbot", "googleother", "googleother-image",
+    "googleother-video", "ccbot", "petalbot", "semrushbot", "ahrefsbot",
+    "mj12bot", "dotbot", "dataforseobot", "blexbot", "diffbot",
+    "applebot-extended", "scrapy", "imagesiftbot", "youbot", "cohere-ai",
+    "cohere-training-data-crawler", "ai2bot", "ai2bot-dolma", "timpibot",
+    "omgilibot", "webzio-extended", "deepseekbot", "pangubot", "chatgpt-user",
+    "oai-searchbot", "claude-web", "claude-user", "claude-searchbot",
+    "meta-externalfetcher", "perplexitybot",
 ]
+
+
+def scraper_bypass_pattern(token: str) -> str:
+    # Bunny runs Lua string.find for pattern: conditions. Match case-insensitively
+    # anywhere in the header; only the router decides whether to block.
+    # https://bunny.net/docs/cdn/edge-rules/pattern-matching
+    return "pattern:" + "".join(
+        f"[{c}{c.upper()}]" if "a" <= c <= "z" else f"%{c}" if c in "^$()%.[]*+-?" else c
+        for c in token
+    )
 
 
 def build_scraper_bypass_rules() -> List[Dict[str, Any]]:
     rules: List[Dict[str, Any]] = []
+    patterns = [scraper_bypass_pattern(token) for token in SCRAPER_BYPASS_UA_TOKENS]
     # Pack 5 PatternMatches per Trigger and up to 5 Triggers (25 patterns) per Edge Rule.
-    chunks = [
-        SCRAPER_BYPASS_UA_PATTERNS[i : i + 25]
-        for i in range(0, len(SCRAPER_BYPASS_UA_PATTERNS), 25)
-    ]
+    chunks = [patterns[i : i + 25] for i in range(0, len(patterns), 25)]
     for idx, chunk in enumerate(chunks, start=1):
         triggers = [
             {
