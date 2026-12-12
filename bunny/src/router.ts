@@ -206,10 +206,9 @@ export function isLnurlpPath(path: string): boolean {
 
 export function isLnurlpRoute(host: string, method: string, path: string): boolean {
   const hostname = stripPort(host).toLowerCase();
-  const upperMethod = method.toUpperCase();
   return (
     hostname === CANONICAL_LNURLP_HOST &&
-    (upperMethod === "GET" || upperMethod === "HEAD") &&
+    (method === "GET" || method === "HEAD") &&
     isLnurlpPath(path)
   );
 }
