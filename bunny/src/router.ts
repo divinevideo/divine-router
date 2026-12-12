@@ -1054,3 +1054,203 @@ export function strictTvUnavailableResponse(): Response {
     '{"error":"Strict content check unavailable"}',
   );
 }
+
+export const CLIENT_CLASS_HEADER = "x-divine-client-class";
+
+export type ClientClass = "browser" | "search" | "social";
+
+const SEARCH_CRAWLER_PATTERNS: readonly string[] = [
+  "googlebot",
+  "bingbot",
+  "yandexbot",
+  "duckduckbot",
+  "baiduspider",
+  "applebot",
+];
+
+const SOCIAL_CRAWLER_PATTERNS: readonly string[] = [
+  "facebookexternalhit",
+  "twitterbot",
+  "linkedinbot",
+  "slackbot",
+  "discordbot",
+  "telegrambot",
+  "whatsapp",
+  "signal",
+  "embedly",
+  "quora link preview",
+  "showyoubot",
+  "outbrain",
+  "pinterestbot",
+  "pinterest/0.",
+  "vkshare",
+  "w3c_validator",
+  "facebot",
+  "ia_archiver",
+];
+
+/**
+ * Mirrors `classify_client_class` in `src/main.rs`: search engines take precedence
+ * over social preview crawlers so `divine-web` can vary on coarse client class.
+ */
+export function classifyClientClass(userAgent: string | null | undefined): ClientClass {
+  if (!userAgent) return "browser";
+  const normalized = userAgent.toLowerCase();
+  if (SEARCH_CRAWLER_PATTERNS.some((p) => normalized.includes(p))) return "search";
+  if (SOCIAL_CRAWLER_PATTERNS.some((p) => normalized.includes(p))) return "social";
+  return "browser";
+}
+
+const BLOCKED_SCRAPER_USER_AGENTS: readonly string[] = [
+  "gptbot",
+  "claudebot",
+  "anthropic-ai",
+  "bytespider",
+  "amazonbot",
+  "meta-externalagent",
+  "facebookbot",
+  "googleother",
+  "googleother-image",
+  "googleother-video",
+  "ccbot",
+  "petalbot",
+  "semrushbot",
+  "ahrefsbot",
+  "mj12bot",
+  "dotbot",
+  "dataforseobot",
+  "blexbot",
+  "diffbot",
+  "applebot-extended",
+  "scrapy",
+  "imagesiftbot",
+  "youbot",
+  "cohere-ai",
+  "cohere-training-data-crawler",
+  "ai2bot",
+  "ai2bot-dolma",
+  "timpibot",
+  "omgilibot",
+  "webzio-extended",
+  "deepseekbot",
+  "pangubot",
+];
+
+const ASSISTANT_GUIDE_ONLY_USER_AGENTS: readonly string[] = [
+  "chatgpt-user",
+  "oai-searchbot",
+  "claude-web",
+  "claude-user",
+  "claude-searchbot",
+  "meta-externalfetcher",
+  "perplexitybot",
+];
+
+const STATIC_PUBLIC_INFO_PATHS: ReadonlySet<string> = new Set([
+  // Legal and compliance
+  "/safety",
+  "/terms",
+  "/privacy",
+  "/dmca",
+  "/delete-account",
+  // About, press, and news (301 redirects to about.divine.video)
+  "/about",
+  "/press",
+  "/news",
+  "/media-resources",
+  "/news/vine-revisited",
+  // Product descriptions, help, FAQ, and family guides
+  "/faq",
+  "/services",
+  "/support",
+  "/authenticity",
+  "/human-created",
+  "/proofmode",
+  "/open-source",
+  "/kids",
+  "/age-review",
+  "/download",
+  "/exit",
+  "/account-portability",
+  "/get-embed",
+  "/merch",
+  "/supporters",
+  "/family",
+  "/family/talking-to-your-teen",
+  "/family/media-plan",
+  "/family/when-something-goes-wrong",
+  "/family/safety-tools",
+]);
+
+function userAgentMatchesAnyToken(userAgent: string, tokens: readonly string[]): boolean {
+  const segments = userAgent.split(/[^A-Za-z0-9_-]+/).filter((s) => s.length > 0);
+  return segments.some((seg) => {
+    const lower = seg.toLowerCase();
+    return tokens.includes(lower);
+  });
+}
+
+function isOwnedWebHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  const bare = lower.startsWith("www.") ? lower.slice(4) : lower;
+  return isOwnedApexDomain(bare);
+}
+
+function isStaticPublicInfoPath(path: string): boolean {
+  const normalized = path.length > 1 && path.endsWith("/") ? path.slice(0, -1) : path;
+  return STATIC_PUBLIC_INFO_PATHS.has(normalized);
+}
+
+function isScraperExemptPath(host: string, path: string): boolean {
+  if (path.split("/").some((segment) => segment === "..")) {
+    return false;
+  }
+  const hostname = host.split(":")[0] ?? host;
+  return (
+    path.startsWith("/.well-known/") ||
+    (path === "/robots.txt" && classifyHost(host).kind !== "Username") ||
+    (isOwnedApexDomain(hostname) && isActivityPubPath(path)) ||
+    (isOwnedWebHost(hostname) && isStaticPublicInfoPath(path))
+  );
+}
+
+function isAssistantGuideRequest(method: string, path: string): boolean {
+  const upper = method.toUpperCase();
+  return path === "/llms.txt" && (upper === "GET" || upper === "HEAD");
+}
+
+/**
+ * Mirrors `should_block_scraper_for_host` in `src/main.rs` (PRs #39, #46, #49).
+ */
+export function shouldBlockScraperForHost(
+  host: string,
+  method: string,
+  path: string,
+  userAgent: string | null | undefined,
+): boolean {
+  if (method.toUpperCase() === "OPTIONS" || isScraperExemptPath(host, path)) {
+    return false;
+  }
+  if (!userAgent) {
+    return false;
+  }
+  if (userAgentMatchesAnyToken(userAgent, BLOCKED_SCRAPER_USER_AGENTS)) {
+    return true;
+  }
+  if (userAgentMatchesAnyToken(userAgent, ASSISTANT_GUIDE_ONLY_USER_AGENTS)) {
+    return !isAssistantGuideRequest(method, path) || classifyHost(host).kind === "Username";
+  }
+  return false;
+}
+
+export function blockedScraperResponse(): Response {
+  return new Response("Forbidden\n", {
+    status: 403,
+    headers: {
+      "content-type": "text/plain; charset=utf-8",
+      "cache-control": "private, no-store",
+      "cdn-cache-control": "no-store",
+      vary: "User-Agent",
+    },
+  });
+}

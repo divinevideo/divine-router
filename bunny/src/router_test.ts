@@ -1,7 +1,7 @@
 // ABOUTME: Comprehensive unit and integration test suite for the Bunny Edge Scripting router port.
 // ABOUTME: Mirrors every routing, header, caching, Accept-Encoding, and identity test in src/main.rs.
 
-import { assertEquals, assertMatch } from "@std/assert";
+import { assert, assertEquals, assertMatch } from "@std/assert";
 import {
   ACTIVITYPUB_BACKEND,
   ACTIVITYPUB_BACKEND_HOST,
@@ -19,7 +19,9 @@ import {
   CANDIDATE_BACKEND_HOST,
   candidateCacheAction,
   CANONICAL_API_HOST,
+  classifyClientClass,
   classifyHost,
+  CLIENT_CLASS_HEADER,
   EDGE_STALE_IF_ERROR_SECS,
   FUNNELCAKE_API_BACKEND,
   FUNNELCAKE_BACKEND_HOST,
@@ -43,6 +45,7 @@ import {
   RETIRED_SYSTEM_SUBDOMAINS,
   retiredSystemResponse,
   routeDecisionFor,
+  shouldBlockScraperForHost,
   SHORTENER_BACKEND,
   SHORTENER_BACKEND_HOST,
   shouldBypassCache,
@@ -62,7 +65,7 @@ import {
   tvRequest,
   type UsernameData,
 } from "./router.ts";
-import { createPullZoneMiddleware, createRouterHandler } from "./handler.ts";
+import { applyResponseCachePolicy, createPullZoneMiddleware, createRouterHandler } from "./handler.ts";
 import {
   BunnyDatabaseUsernameStore,
   lookupUsernameWithFallback,
@@ -1732,4 +1735,255 @@ Deno.test("Bunny strict TV enforces policy and zero-Age on authenticated and cal
     });
     assertEquals(aged.status, 503, req.url);
   }
+});
+
+Deno.test("scraper blocking, assistant guide, and static public info exemptions match src/main.rs", async () => {
+  // Blocked training & SEO scrapers on catalog/API/profile routes.
+  for (const ua of ["GPTBot/1.2", "ClaudeBot/1.0", "GoogleOther", "Bytespider", "AhrefsBot/7.0"]) {
+    assertEquals(shouldBlockScraperForHost("divine.video", "GET", "/discovery", ua), true, ua);
+    assertEquals(shouldBlockScraperForHost("api.divine.video", "GET", "/api/videos", ua), true, ua);
+    assertEquals(shouldBlockScraperForHost("alice.divine.video", "GET", "/", ua), true, ua);
+    // OPTIONS and /.well-known/ remain exempt.
+    assertEquals(shouldBlockScraperForHost("divine.video", "OPTIONS", "/discovery", ua), false, ua);
+    assertEquals(
+      shouldBlockScraperForHost("divine.video", "GET", "/.well-known/nostr.json", ua),
+      false,
+      ua,
+    );
+    // /robots.txt exempt on apex/API, not username hosts.
+    assertEquals(shouldBlockScraperForHost("divine.video", "GET", "/robots.txt", ua), false, ua);
+    assertEquals(
+      shouldBlockScraperForHost("alice.divine.video", "GET", "/robots.txt", ua),
+      true,
+      ua,
+    );
+  }
+
+  // Legitimate search and social preview crawlers are never blocked.
+  for (
+    const ua of [
+      "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+      "Applebot/0.1",
+      "Twitterbot/1.0",
+      "Slackbot-LinkExpanding 1.0",
+      "Discordbot/2.0",
+      "facebookexternalhit/1.1",
+    ]
+  ) {
+    assertEquals(shouldBlockScraperForHost("divine.video", "GET", "/video/abc", ua), false, ua);
+  }
+
+  // Assistant fetchers can read GET/HEAD /llms.txt on non-username hosts, blocked elsewhere.
+  for (const ua of ["ChatGPT-User/1.0", "PerplexityBot/1.0", "Claude-Web/1.0"]) {
+    assertEquals(shouldBlockScraperForHost("api.divine.video", "GET", "/llms.txt", ua), false, ua);
+    assertEquals(shouldBlockScraperForHost("api.divine.video", "HEAD", "/llms.txt", ua), false, ua);
+    assertEquals(shouldBlockScraperForHost("api.divine.video", "POST", "/llms.txt", ua), true, ua);
+    assertEquals(shouldBlockScraperForHost("api.divine.video", "GET", "/api/videos", ua), true, ua);
+    assertEquals(
+      shouldBlockScraperForHost("alice.divine.video", "GET", "/llms.txt", ua),
+      true,
+      ua,
+    );
+  }
+
+  // Static legal/about/product info pages exempt on owned web hosts only.
+  const publicPages = [
+    "/safety",
+    "/terms",
+    "/privacy",
+    "/dmca",
+    "/delete-account",
+    "/about",
+    "/press",
+    "/news",
+    "/media-resources",
+    "/news/vine-revisited",
+    "/faq",
+    "/services",
+    "/support",
+    "/authenticity",
+    "/human-created",
+    "/proofmode",
+    "/open-source",
+    "/kids",
+    "/age-review",
+    "/download",
+    "/exit",
+    "/account-portability",
+    "/get-embed",
+    "/merch",
+    "/supporters",
+    "/family",
+    "/family/talking-to-your-teen",
+    "/family/media-plan",
+    "/family/when-something-goes-wrong",
+    "/family/safety-tools",
+  ];
+  for (const host of ["divine.video", "www.divine.video", "dvines.org", "www.dvines.org"]) {
+    for (const page of publicPages) {
+      assertEquals(
+        shouldBlockScraperForHost(host, "GET", page, "GoogleOther"),
+        false,
+        `${host}${page}`,
+      );
+      assertEquals(
+        shouldBlockScraperForHost(host, "GET", `${page}/`, "ChatGPT-User/1.0"),
+        false,
+        `${host}${page}/`,
+      );
+    }
+  }
+  assertEquals(shouldBlockScraperForHost("api.divine.video", "GET", "/privacy", "GoogleOther"), true);
+  assertEquals(
+    shouldBlockScraperForHost("alice.divine.video", "GET", "/privacy", "GoogleOther"),
+    true,
+  );
+  assertEquals(
+    shouldBlockScraperForHost("divine.video", "GET", "/privacy/../discovery", "GoogleOther"),
+    true,
+  );
+
+  // End-to-end: blocked scraper gets 403 before hitting fetcher or username store in both modes.
+  let fetchCalls = 0;
+  const standalone = createRouterHandler({
+    fetcher: () => {
+      fetchCalls++;
+      return Promise.resolve(new Response("ok"));
+    },
+  });
+  const blockedStandalone = await standalone(
+    new Request("https://divine.video/discovery", {
+      headers: { host: "divine.video", "user-agent": "GPTBot/1.2" },
+    }),
+  );
+  assertEquals(blockedStandalone.status, 403);
+  assertEquals(blockedStandalone.headers.get("cache-control"), "private, no-store");
+  assertEquals(blockedStandalone.headers.get("cdn-cache-control"), "no-store");
+  assertEquals(blockedStandalone.headers.get("vary"), "User-Agent");
+  assertEquals(fetchCalls, 0);
+
+  const mw = createPullZoneMiddleware({ hopToken: "test-hop" });
+  const blockedMw = await mw.onOriginRequest({
+    request: new Request("https://divine.video/discovery", {
+      headers: { host: "divine.video", "user-agent": "ClaudeBot/1.0" },
+    }),
+  });
+  assertEquals(blockedMw instanceof Response, true);
+  assertEquals((blockedMw as Response).status, 403);
+  assertEquals((blockedMw as Response).headers.get("cdn-cache-control"), "no-store");
+});
+
+Deno.test("client class classification stamps X-Divine-Client-Class on MAIN_BACKEND and overwrites spoofed values", async () => {
+  assertEquals(classifyClientClass("Mozilla/5.0 Chrome/120"), "browser");
+  assertEquals(classifyClientClass("Googlebot/2.1"), "search");
+  assertEquals(classifyClientClass("Twitterbot/1.0"), "social");
+  // Search takes precedence over social when both match.
+  assertEquals(classifyClientClass("Googlebot Twitterbot"), "search");
+
+  const seen: { host: string; cls: string | null }[] = [];
+  const standalone = createRouterHandler({
+    fetcher: (_input, init) => {
+      const hdrs = new Headers(init?.headers);
+      seen.push({ host: hdrs.get("host") ?? "", cls: hdrs.get(CLIENT_CLASS_HEADER) });
+      return Promise.resolve(new Response("ok"));
+    },
+  });
+
+  await standalone(
+    new Request("https://divine.video/", {
+      headers: {
+        host: "divine.video",
+        "user-agent": "Mozilla/5.0 (compatible; Googlebot/2.1)",
+        [CLIENT_CLASS_HEADER]: "spoofed",
+      },
+    }),
+  );
+  await standalone(
+    new Request("https://api.divine.video/api/videos", {
+      headers: {
+        host: "api.divine.video",
+        "user-agent": "Twitterbot/1.0",
+        [CLIENT_CLASS_HEADER]: "spoofed",
+      },
+    }),
+  );
+
+  assertEquals(seen[0], { host: MAIN_BACKEND_HOST, cls: "search" });
+  assertEquals(seen[1], { host: FUNNELCAKE_BACKEND_HOST, cls: null });
+});
+
+Deno.test("both Bunny modes keep class-varied profile responses out of shared caches", async () => {
+  const usernameStore = new MemoryUsernameStore({ alice: { pubkey: "pk", status: "active" } });
+  const middleware = createPullZoneMiddleware({ usernameStore });
+
+  for (const varies of [true, false]) {
+    const originResponse = () =>
+      new Response("profile", {
+        headers: {
+          "cache-control": "public, max-age=300",
+          "surrogate-control": "max-age=300",
+          "vary": varies ? "X-Divine-Client-Class, User-Agent" : "Accept-Encoding",
+        },
+      });
+    const profileRequest = () => new Request("https://alice.divine.video/");
+    const standalone = createRouterHandler({
+      usernameStore,
+      fetcher: () => Promise.resolve(originResponse()),
+    });
+    const upstream = await middleware.onOriginRequest({ request: profileRequest() });
+    assert(upstream instanceof Request);
+    const responses = [
+      await standalone(profileRequest()),
+      await middleware.onOriginResponse({ request: upstream, response: originResponse() }),
+    ];
+    for (const response of responses) {
+      assertEquals(await response.text(), "profile");
+      assertEquals(
+        response.headers.get("cache-control"),
+        varies ? "private, no-store" : "public, max-age=300",
+      );
+      assertEquals(response.headers.get("cdn-cache-control"), varies ? "no-store" : null);
+      assertEquals(response.headers.get("surrogate-control"), varies ? null : "max-age=300");
+    }
+  }
+});
+
+Deno.test("responses varying on X-Divine-Client-Class, User-Agent, or * are marked uncacheable on Bunny", () => {
+  const mode = { kind: "Cacheable" as const, fallbackTtlSecs: null, honorsOriginStaleIfError: false };
+
+  for (
+    const vary of [
+      "X-Original-Host, X-Forwarded-Host, X-Divine-Client-Class, User-Agent, Accept-Encoding",
+      "X-Divine-Client-Class, User-Agent",
+      "User-Agent",
+      "*",
+    ]
+  ) {
+    const out = applyResponseCachePolicy(
+      new Response("<html>og</html>", {
+        status: 200,
+        headers: {
+          "cache-control": "public, max-age=300",
+          vary,
+        },
+      }),
+      mode,
+    );
+    assertEquals(out.headers.get("cdn-cache-control"), "no-store", vary);
+    assertEquals(out.headers.get("cache-control"), "private, no-store", vary);
+  }
+
+  // Non-varied static assets remain publicly cacheable at Bunny edge.
+  const staticOut = applyResponseCachePolicy(
+    new Response("body{}", {
+      status: 200,
+      headers: {
+        "cache-control": "public, max-age=31536000, immutable",
+        vary: "X-Original-Host, X-Forwarded-Host, Accept-Encoding",
+      },
+    }),
+    mode,
+  );
+  assertEquals(staticOut.headers.get("cache-control"), "public, max-age=31536000, immutable");
+  assertEquals(staticOut.headers.get("cdn-cache-control")?.includes("no-store"), false);
 });

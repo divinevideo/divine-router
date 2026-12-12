@@ -121,6 +121,87 @@ def upsert_env_vars(client: BunnyClient, script_id: int, env_vars: Dict[str, str
             )
 
 
+# Keep in sync with both User-Agent policy lists in bunny/src/router.ts.
+SCRAPER_BYPASS_UA_TOKENS = [
+    "gptbot", "claudebot", "anthropic-ai", "bytespider", "amazonbot",
+    "meta-externalagent", "facebookbot", "googleother", "googleother-image",
+    "googleother-video", "ccbot", "petalbot", "semrushbot", "ahrefsbot",
+    "mj12bot", "dotbot", "dataforseobot", "blexbot", "diffbot",
+    "applebot-extended", "scrapy", "imagesiftbot", "youbot", "cohere-ai",
+    "cohere-training-data-crawler", "ai2bot", "ai2bot-dolma", "timpibot",
+    "omgilibot", "webzio-extended", "deepseekbot", "pangubot", "chatgpt-user",
+    "oai-searchbot", "claude-web", "claude-user", "claude-searchbot",
+    "meta-externalfetcher", "perplexitybot",
+]
+
+# Keep in sync with the search and social client classes in bunny/src/router.ts.
+CLIENT_CLASS_UA_TOKENS = [
+    "googlebot", "bingbot", "yandexbot", "duckduckbot", "baiduspider", "applebot",
+    "facebookexternalhit", "twitterbot", "linkedinbot", "slackbot", "discordbot",
+    "telegrambot", "whatsapp", "signal", "embedly", "quora link preview",
+    "showyoubot", "outbrain", "pinterestbot", "pinterest/0.", "vkshare",
+    "w3c_validator", "facebot", "ia_archiver",
+]
+
+
+def user_agent_pattern(token: str) -> str:
+    # Bunny runs Lua string.find for pattern: conditions. Match case-insensitively
+    # anywhere in the header.
+    # https://bunny.net/docs/cdn/edge-rules/pattern-matching
+    return "pattern:" + "".join(
+        f"[{c}{c.upper()}]" if "a" <= c <= "z" else f"%{c}" if c in "^$()%.[]*+-?" else c
+        for c in token
+    )
+
+
+def build_user_agent_rules(
+    tokens: List[str], description: str, action: Dict[str, Any]
+) -> List[Dict[str, Any]]:
+    rules: List[Dict[str, Any]] = []
+    patterns = [user_agent_pattern(token) for token in tokens]
+    # Pack 5 PatternMatches per Trigger and up to 5 Triggers (25 patterns) per Edge Rule.
+    chunks = [patterns[i : i + 25] for i in range(0, len(patterns), 25)]
+    for idx, chunk in enumerate(chunks, start=1):
+        triggers = [
+            {
+                "Type": 1,  # RequestHeader
+                "PatternMatchingType": 0,  # MatchAny
+                "Parameter1": "User-Agent",
+                "PatternMatches": chunk[j : j + 5],
+            }
+            for j in range(0, len(chunk), 5)
+        ]
+        rules.append(
+            {
+                "Description": f"divine-router: {description} (part {idx})",
+                "Enabled": True,
+                **action,
+                "TriggerMatchingType": 0,  # MatchAny
+                "Triggers": triggers,
+            }
+        )
+    return rules
+
+
+def build_scraper_bypass_rules() -> List[Dict[str, Any]]:
+    return build_user_agent_rules(
+        SCRAPER_BYPASS_UA_TOKENS,
+        "bypass cache for scraper/assistant UAs",
+        {
+            "ActionType": 3,  # OverrideCacheTime
+            "ActionParameter1": "0",
+            "ExtraActions": [
+                {"ActionType": 34},  # DisableRequestCoalescing
+                {
+                    "ActionType": 5,  # SetResponseHeader
+                    "ActionParameter1": "Cache-Control",
+                    "ActionParameter2": "private, no-store",
+                },
+            ],
+        },
+    )
+
+
 def configure_api_pull_zone(
     client: BunnyClient,
     pull_zone_id: int,
@@ -157,27 +238,25 @@ def configure_api_pull_zone(
     existing_rules = {r.get("Description"): r for r in (pz.get("EdgeRules") or [])}
 
     desired_rules: List[Dict[str, Any]] = [
+        *build_scraper_bypass_rules(),
+        # The response's no-store policy does not separate in-flight requests.
+        *build_user_agent_rules(
+            CLIENT_CLASS_UA_TOKENS,
+            "disable request coalescing for search and social UAs",
+            {"ActionType": 34},  # DisableRequestCoalescing
+        ),
         {
             "Description": "divine-router: bypass cache when Authorization header is present",
             "Enabled": True,
             "ActionType": 3,  # OverrideCacheTime
             "ActionParameter1": "0",
-            "TriggerMatchingType": 0,  # MatchAny
-            "Triggers": [
+            "ExtraActions": [
                 {
-                    "Type": 1,  # RequestHeader
-                    "PatternMatchingType": 0,  # MatchAny
-                    "Parameter1": "Authorization",
-                    "PatternMatches": ["*"],
+                    "ActionType": 5,  # SetResponseHeader
+                    "ActionParameter1": "Cache-Control",
+                    "ActionParameter2": "private, no-store",
                 }
             ],
-        },
-        {
-            "Description": "divine-router: mark Authorization responses private no-store",
-            "Enabled": True,
-            "ActionType": 5,  # SetResponseHeader
-            "ActionParameter1": "Cache-Control",
-            "ActionParameter2": "private, no-store",
             "TriggerMatchingType": 0,  # MatchAny
             "Triggers": [
                 {
@@ -193,6 +272,13 @@ def configure_api_pull_zone(
             "Enabled": True,
             "ActionType": 3,  # OverrideCacheTime
             "ActionParameter1": "0",
+            "ExtraActions": [
+                {
+                    "ActionType": 5,  # SetResponseHeader
+                    "ActionParameter1": "Cache-Control",
+                    "ActionParameter2": "private, no-store",
+                }
+            ],
             "TriggerMatchingType": 0,  # MatchAny
             "Triggers": [
                 {
@@ -204,23 +290,7 @@ def configure_api_pull_zone(
             ],
         },
         {
-            "Description": "divine-router: mark X-Pubkey responses private no-store",
-            "Enabled": True,
-            "ActionType": 5,  # SetResponseHeader
-            "ActionParameter1": "Cache-Control",
-            "ActionParameter2": "private, no-store",
-            "TriggerMatchingType": 0,  # MatchAny
-            "Triggers": [
-                {
-                    "Type": 1,  # RequestHeader
-                    "PatternMatchingType": 0,  # MatchAny
-                    "Parameter1": "X-Pubkey",
-                    "PatternMatches": ["*"],
-                }
-            ],
-        },
-        {
-            "Description": "divine-router: bypass cache for caller-specific recommendations",
+            "Description": "divine-router: bypass cache for caller-specific recommendations (part 1)",
             "Enabled": True,
             "ActionType": 3,  # OverrideCacheTime
             "ActionParameter1": "0",
@@ -233,6 +303,21 @@ def configure_api_pull_zone(
                         "*://*/api/users/*/recommendations?*followed_hashtags*",
                         "*://*/api/users/*/recommendations/?*followed_hashtags*",
                         "*://*/api/users/*/recommendations?*preferred_languages*",
+                    ],
+                }
+            ],
+        },
+        {
+            "Description": "divine-router: bypass cache for caller-specific recommendations (part 2)",
+            "Enabled": True,
+            "ActionType": 3,  # OverrideCacheTime
+            "ActionParameter1": "0",
+            "TriggerMatchingType": 0,  # MatchAny
+            "Triggers": [
+                {
+                    "Type": 0,  # Url
+                    "PatternMatchingType": 0,  # MatchAny
+                    "PatternMatches": [
                         "*://*/api/users/*/recommendations/?*preferred_languages*",
                         "*://*/api/users/*/recommendations?*seed*",
                         "*://*/api/users/*/recommendations/?*seed*",
@@ -308,7 +393,7 @@ def configure_api_pull_zone(
             ],
         },
         {
-            "Description": "divine-router: bypass cache for exact mobile API routes",
+            "Description": "divine-router: bypass cache for exact mobile API routes (part 1)",
             "Enabled": True,
             "ActionType": 3,  # OverrideCacheTime
             "ActionParameter1": "0",
@@ -323,6 +408,21 @@ def configure_api_pull_zone(
                         "*://*/v1/minor-review-cases/greenlight",
                         "*://*/v1/minor-review-cases/greenlight?*",
                         "*://*/v1/minor-review-cases/*/parent-contact",
+                    ],
+                },
+            ],
+        },
+        {
+            "Description": "divine-router: bypass cache for exact mobile API routes (part 2)",
+            "Enabled": True,
+            "ActionType": 3,  # OverrideCacheTime
+            "ActionParameter1": "0",
+            "TriggerMatchingType": 0,  # MatchAny
+            "Triggers": [
+                {
+                    "Type": 0,  # Url
+                    "PatternMatchingType": 0,  # MatchAny
+                    "PatternMatches": [
                         "*://*/v1/minor-review-cases/*/parent-contact?*",
                         "*://*/v1/minor-review-cases/*/parent-consent",
                         "*://*/v1/minor-review-cases/*/parent-consent?*",
@@ -333,7 +433,7 @@ def configure_api_pull_zone(
             ],
         },
         {
-            "Description": "divine-router: bypass cache for short links (/l)",
+            "Description": "divine-router: bypass cache for short links (/l apex)",
             "Enabled": True,
             "ActionType": 3,  # OverrideCacheTime
             "ActionParameter1": "0",
@@ -346,6 +446,21 @@ def configure_api_pull_zone(
                         "*://divine.video/l",
                         "*://divine.video/l?*",
                         "*://divine.video/l/*",
+                    ],
+                },
+            ],
+        },
+        {
+            "Description": "divine-router: bypass cache for short links (/l www)",
+            "Enabled": True,
+            "ActionType": 3,  # OverrideCacheTime
+            "ActionParameter1": "0",
+            "TriggerMatchingType": 0,  # MatchAny
+            "Triggers": [
+                {
+                    "Type": 0,  # Url
+                    "PatternMatchingType": 0,  # MatchAny
+                    "PatternMatches": [
                         "*://www.divine.video/l",
                         "*://www.divine.video/l?*",
                         "*://www.divine.video/l/*",
@@ -354,7 +469,7 @@ def configure_api_pull_zone(
             ],
         },
         {
-            "Description": "divine-router: bypass cache for short links (/api/links)",
+            "Description": "divine-router: bypass cache for short links (/api/links apex)",
             "Enabled": True,
             "ActionType": 3,  # OverrideCacheTime
             "ActionParameter1": "0",
@@ -367,6 +482,21 @@ def configure_api_pull_zone(
                         "*://divine.video/api/links",
                         "*://divine.video/api/links?*",
                         "*://divine.video/api/links/*",
+                    ],
+                },
+            ],
+        },
+        {
+            "Description": "divine-router: bypass cache for short links (/api/links www)",
+            "Enabled": True,
+            "ActionType": 3,  # OverrideCacheTime
+            "ActionParameter1": "0",
+            "TriggerMatchingType": 0,  # MatchAny
+            "Triggers": [
+                {
+                    "Type": 0,  # Url
+                    "PatternMatchingType": 0,  # MatchAny
+                    "PatternMatches": [
                         "*://www.divine.video/api/links",
                         "*://www.divine.video/api/links?*",
                         "*://www.divine.video/api/links/*",

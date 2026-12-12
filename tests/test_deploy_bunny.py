@@ -4,14 +4,14 @@
 import contextlib
 import importlib.util
 import io
+import re
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-_SPEC = importlib.util.spec_from_file_location(
-    "deploy_bunny", Path(__file__).resolve().parent.parent / "bunny" / "deploy_bunny.py"
-)
+_BUNNY_DIR = Path(__file__).resolve().parent.parent / "bunny"
+_SPEC = importlib.util.spec_from_file_location("deploy_bunny", _BUNNY_DIR / "deploy_bunny.py")
 deploy_bunny = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(deploy_bunny)
 
@@ -72,6 +72,19 @@ class DeployBunnyTests(unittest.TestCase):
         rules = [body for method, path, body in client.calls if path.endswith("/edgerules/addOrUpdate")]
         descriptions = [r["Description"] for r in rules]
         self.assertEqual(len(descriptions), len(set(descriptions)))
+        self.assertLessEqual(len(rules), 20, "Bunny Pull Zones enforce a 20 Edge Rule limit by default")
+        for rule in rules:
+            self.assertLessEqual(
+                len(rule["Triggers"]),
+                5,
+                f"Bunny API allows max 5 Triggers per Edge Rule: {rule['Description']}",
+            )
+            for trigger in rule["Triggers"]:
+                self.assertLessEqual(
+                    len(trigger.get("PatternMatches", [])),
+                    5,
+                    f"Bunny API allows max 5 PatternMatches per trigger: {rule['Description']}",
+                )
         patterns = [p for r in rules for t in r["Triggers"] for p in t.get("PatternMatches", [])]
         for route in (
             "*://*/v1/account/moderation-status?*",
@@ -85,14 +98,53 @@ class DeployBunnyTests(unittest.TestCase):
             "*://*/api/users/*/recommendations/?*seed*",
         ):
             self.assertIn(route, patterns)
-        header_triggers = [
-            (r["ActionType"], r["ActionParameter1"], t.get("Parameter1"))
-            for r in rules
-            for t in r["Triggers"]
-            if t.get("Type") == 1
+        header_actions = []
+        for r in rules:
+            actions = [(r["ActionType"], r.get("ActionParameter1"))] + [
+                (ea["ActionType"], ea.get("ActionParameter1")) for ea in r.get("ExtraActions", [])
+            ]
+            for t in r["Triggers"]:
+                if t.get("Type") == 1:
+                    for action_type, param in actions:
+                        header_actions.append((action_type, param, t.get("Parameter1")))
+        self.assertIn((3, "0", "Authorization"), header_actions)
+        self.assertIn((5, "Cache-Control", "Authorization"), header_actions)
+        self.assertIn((3, "0", "X-Pubkey"), header_actions)
+        self.assertIn((5, "Cache-Control", "X-Pubkey"), header_actions)
+        self.assertIn((3, "0", "User-Agent"), header_actions)
+        self.assertIn((5, "Cache-Control", "User-Agent"), header_actions)
+        self.assertIn((34, None, "User-Agent"), header_actions)
+
+    def assert_router_patterns(self, names, patterns):
+        source = (_BUNNY_DIR / "src" / "router.ts").read_text(encoding="utf-8")
+        tokens = set()
+        for name in names:
+            match = re.search(rf"const {name}: readonly string\[\] = \[(.*?)\];", source, re.S)
+            self.assertIsNotNone(match)
+            tokens.update(re.findall(r'"([^"]+)"', match.group(1)))
+        self.assertCountEqual(patterns, [deploy_bunny.user_agent_pattern(t) for t in tokens])
+
+    def test_user_agent_rules_cover_router_policy(self):
+        client = FakeClient(scripts=[{"Id": 1, "Name": "x", "ScriptType": 1}])
+        self.assertEqual(self._run(client, "standalone"), 0)
+        rules = [body for _, path, body in client.calls if path.endswith("/edgerules/addOrUpdate")]
+        ua_rules = [
+            (rule, trigger["PatternMatches"]) for rule in rules
+            for trigger in rule["Triggers"]
+            if trigger.get("Parameter1") == "User-Agent"
         ]
-        self.assertIn((3, "0", "X-Pubkey"), header_triggers)
-        self.assertIn((5, "Cache-Control", "X-Pubkey"), header_triggers)
+        self.assert_router_patterns(
+            ("BLOCKED_SCRAPER_USER_AGENTS", "ASSISTANT_GUIDE_ONLY_USER_AGENTS"),
+            [p for rule, patterns in ua_rules if rule["ActionType"] == 3 for p in patterns],
+        )
+        self.assert_router_patterns(
+            ("SEARCH_CRAWLER_PATTERNS", "SOCIAL_CRAWLER_PATTERNS"),
+            [p for rule, patterns in ua_rules if rule["ActionType"] == 34 for p in patterns],
+        )
+        self.assertEqual(
+            deploy_bunny.user_agent_pattern("sample-bot/2."),
+            "pattern:[sS][aA][mM][pP][lL][eE]%-[bB][oO][tT]/2%.",
+        )
 
 
 if __name__ == "__main__":
