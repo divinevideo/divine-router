@@ -29,11 +29,14 @@ import {
   isPublicDivineHost,
   isRetiredSystemSubdomain,
   isRssFeedPath,
+  isLnurlpRoute,
   isShortLinkRoute,
   MAIN_BACKEND,
   MAIN_BACKEND_HOST,
   MOBILE_API_BACKEND,
   MOBILE_API_BACKEND_HOST,
+  NAME_SERVER_BACKEND,
+  NAME_SERVER_BACKEND_HOST,
   normalizedAcceptEncoding,
   normalizedApiPathSegments,
   parseStrictTvAgeSecs,
@@ -132,6 +135,167 @@ Deno.test("short link backend uses assigned origin and passes", () => {
   assertEquals(headers.backendHost, SHORTENER_BACKEND_HOST);
   assertEquals(headers.forwardedHost, "www.divine.video");
   assertEquals(headers.forwardedProto, "https");
+});
+
+Deno.test("LNURL-pay matches only canonical divine.video apex single-segment read requests", () => {
+  for (const host of ["divine.video", "DIVINE.VIDEO", "divine.video:443"]) {
+    for (const method of ["GET", "HEAD"]) {
+      for (
+        const path of [
+          "/.well-known/lnurlp/alice",
+          "/.well-known/lnurlp/Alice",
+          "/.well-known/lnurlp/alice_123",
+          "/.well-known/lnurlp/alice.bob",
+          "/.well-known/lnurlp/xn--nxasmq6b",
+        ]
+      ) {
+        assertEquals(isLnurlpRoute(host, method, path), true, `${host} ${method} ${path}`);
+        assertEquals(routeDecisionFor(host, method, path), {
+          kind: "Passthrough",
+          backend: NAME_SERVER_BACKEND,
+        });
+      }
+    }
+    for (const method of ["get", "head", "Get", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"]) {
+      assertEquals(isLnurlpRoute(host, method, "/.well-known/lnurlp/alice"), false);
+      assertEquals(routeDecisionFor(host, method, "/.well-known/lnurlp/alice"), {
+        kind: "Passthrough",
+        backend: MAIN_BACKEND,
+      });
+    }
+    for (
+      const path of [
+        "/.well-known/lnurlp",
+        "/.well-known/lnurlp/",
+        "/.well-known/lnurlp/alice/extra",
+        "/.well-known/lnurlp/.",
+        "/.well-known/lnurlp/..",
+        "/.well-known/lnurlp/%2e",
+        "/.well-known/lnurlp/%2e%2e",
+        "/.well-known/lnurlp/..%2fapi%2fadmin",
+        "/.well-known/lnurlp/alice%2fbob",
+        "/.well-known/lnurlp/alice%5cbob",
+        "/.well-known/lnurlp/alice%00bob",
+        "/.well-known/lnurlp/alice%7fbob",
+        "/.well-known/nostr.json",
+        "/.well-known/webfinger",
+        "/.well-known/atproto-did",
+        "/.well-known/nodeinfo",
+        "/api/lightning/callback/alice",
+        "/api/lightning/wallet",
+      ]
+    ) {
+      assertEquals(isLnurlpRoute(host, "GET", path), false, `${host} ${path}`);
+    }
+  }
+  for (
+    const host of [
+      "www.divine.video",
+      "dvines.org",
+      "api.divine.video",
+      "alice.divine.video",
+      "names.divine.video",
+      "divine.video.",
+      "divine.video.example.com",
+      "evil-divine.video",
+    ]
+  ) {
+    assertEquals(isLnurlpRoute(host, "GET", "/.well-known/lnurlp/alice"), false, host);
+  }
+});
+
+Deno.test("LNURL-pay backend uses names.divine.video, passes uncached, and rewrites Host", async () => {
+  assertEquals(backendHostFor(NAME_SERVER_BACKEND), NAME_SERVER_BACKEND_HOST);
+  for (const method of ["GET", "HEAD"]) {
+    assertEquals(
+      passthroughCacheMode(
+        "divine.video",
+        method,
+        "/.well-known/lnurlp/alice",
+        false,
+        false,
+        NAME_SERVER_BACKEND,
+      ),
+      { kind: "Pass" },
+    );
+  }
+
+  let capturedUrl = "";
+  let capturedHeaders: Headers | null = null;
+  const mockFetch: typeof fetch = (input, init) => {
+    capturedUrl = typeof input === "string"
+      ? input
+      : input instanceof URL
+      ? input.toString()
+      : input.url;
+    capturedHeaders = new Headers(init?.headers);
+    return Promise.resolve(
+      new Response(JSON.stringify({ tag: "payRequest" }), {
+        status: 200,
+        headers: {
+          "content-type": "application/json",
+          "cache-control": "public, max-age=60",
+          "access-control-allow-origin": "*",
+        },
+      }),
+    );
+  };
+
+  const handler = createRouterHandler({ fetcher: mockFetch });
+  const res = await handler(
+    new Request("https://divine.video/.well-known/lnurlp/alice", {
+      headers: {
+        host: "divine.video",
+        "x-original-host": "spoofed.example",
+      },
+    }),
+  );
+
+  assertEquals(res.status, 200);
+  assertEquals(capturedUrl, `https://${NAME_SERVER_BACKEND_HOST}/.well-known/lnurlp/alice`);
+  assertEquals(capturedHeaders!.get("host"), NAME_SERVER_BACKEND_HOST);
+  assertEquals(capturedHeaders!.get("x-original-host"), "divine.video");
+  assertEquals(capturedHeaders!.get("x-forwarded-host"), "divine.video");
+  assertEquals(capturedHeaders!.get("x-forwarded-proto"), "https");
+  assertEquals(res.headers.get("cdn-cache-control"), "no-store");
+  assertEquals(res.headers.get("cache-control"), "no-store");
+  assertEquals(res.headers.get("access-control-allow-origin"), "*");
+});
+
+Deno.test("Bunny middleware forwards LNURL-pay HEAD and keeps origin errors uncached", async () => {
+  const { onOriginRequest, onOriginResponse } = createPullZoneMiddleware();
+  const pathAndQuery = "/.well-known/lnurlp/alice?example=1";
+  const request = await onOriginRequest({
+    request: new Request(`https://divine.video${pathAndQuery}`, {
+      method: "HEAD",
+    }),
+  });
+  if (!(request instanceof Request)) {
+    throw new Error("LNURL-pay discovery should be forwarded");
+  }
+  assertEquals(request.url, `https://${NAME_SERVER_BACKEND_HOST}${pathAndQuery}`);
+  assertEquals(request.method, "HEAD");
+  assertEquals(request.headers.get("host"), NAME_SERVER_BACKEND_HOST);
+  assertEquals(request.headers.get("x-original-host"), "divine.video");
+
+  const response = await onOriginResponse({
+    request,
+    response: new Response(null, {
+      status: 404,
+      headers: {
+        "cache-control": "public, max-age=60",
+        "cdn-cache-control": "public, max-age=60",
+        "surrogate-control": "max-age=60",
+        "access-control-allow-origin": "*",
+      },
+    }),
+  });
+  assertEquals(response.status, 404);
+  assertEquals(response.body, null);
+  assertEquals(response.headers.get("cache-control"), "no-store");
+  assertEquals(response.headers.get("cdn-cache-control"), "no-store");
+  assertEquals(response.headers.get("surrogate-control"), null);
+  assertEquals(response.headers.get("access-control-allow-origin"), "*");
 });
 
 Deno.test("NIP-05 response builder covers subdomain, relays, inactive, not found, case", () => {
