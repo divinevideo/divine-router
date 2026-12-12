@@ -65,7 +65,7 @@ import {
   tvRequest,
   type UsernameData,
 } from "./router.ts";
-import { createPullZoneMiddleware, createRouterHandler } from "./handler.ts";
+import { applyResponseCachePolicy, createPullZoneMiddleware, createRouterHandler } from "./handler.ts";
 import {
   BunnyDatabaseUsernameStore,
   lookupUsernameWithFallback,
@@ -1910,4 +1910,44 @@ Deno.test("client class classification stamps X-Divine-Client-Class on MAIN_BACK
 
   assertEquals(seen[0], { host: MAIN_BACKEND_HOST, cls: "search" });
   assertEquals(seen[1], { host: FUNNELCAKE_BACKEND_HOST, cls: null });
+});
+
+Deno.test("responses varying on X-Divine-Client-Class, User-Agent, or * are marked uncacheable on Bunny", () => {
+  const mode = { kind: "Cacheable" as const, fallbackTtlSecs: null, honorsOriginStaleIfError: false };
+
+  for (
+    const vary of [
+      "X-Original-Host, X-Forwarded-Host, X-Divine-Client-Class, User-Agent, Accept-Encoding",
+      "X-Divine-Client-Class, User-Agent",
+      "User-Agent",
+      "*",
+    ]
+  ) {
+    const out = applyResponseCachePolicy(
+      new Response("<html>og</html>", {
+        status: 200,
+        headers: {
+          "cache-control": "public, max-age=300",
+          vary,
+        },
+      }),
+      mode,
+    );
+    assertEquals(out.headers.get("cdn-cache-control"), "no-store", vary);
+    assertEquals(out.headers.get("cache-control"), "private, no-store", vary);
+  }
+
+  // Non-varied static assets remain publicly cacheable at Bunny edge.
+  const staticOut = applyResponseCachePolicy(
+    new Response("body{}", {
+      status: 200,
+      headers: {
+        "cache-control": "public, max-age=31536000, immutable",
+        vary: "X-Original-Host, X-Forwarded-Host, Accept-Encoding",
+      },
+    }),
+    mode,
+  );
+  assertEquals(staticOut.headers.get("cache-control"), "public, max-age=31536000, immutable");
+  assertEquals(staticOut.headers.get("cdn-cache-control")?.includes("no-store"), false);
 });

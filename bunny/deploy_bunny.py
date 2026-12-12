@@ -121,6 +121,68 @@ def upsert_env_vars(client: BunnyClient, script_id: int, env_vars: Dict[str, str
             )
 
 
+# Canonical and lowercase User-Agent patterns for pre-cache bypass Edge Rules so
+# blocked scrapers and assistant-guide bots bypass Bunny's cache lookup and
+# request coalescing and always hit onOriginRequest (where exact host/method/path
+# exemptions and case-insensitive matching run). Bunny glob matching is
+# case-sensitive and caps each trigger at 5 PatternMatches and each rule at 5
+# Triggers (25 patterns per Edge Rule).
+SCRAPER_BYPASS_UA_PATTERNS: List[str] = [
+    "*GPTBot*", "*gptbot*", "*ClaudeBot*", "*claudebot*", "*anthropic-ai*",
+    "*Anthropic-AI*", "*Bytespider*", "*bytespider*", "*Amazonbot*", "*amazonbot*",
+    "*meta-externalagent*", "*Meta-ExternalAgent*", "*FacebookBot*", "*facebookbot*", "*GoogleOther*",
+    "*googleother*", "*CCBot*", "*ccbot*", "*PetalBot*", "*petalbot*",
+    "*SemrushBot*", "*semrushbot*", "*AhrefsBot*", "*ahrefsbot*", "*MJ12bot*",
+    "*mj12bot*", "*DotBot*", "*dotbot*", "*DataForSeoBot*", "*dataforseobot*",
+    "*BLEXBot*", "*blexbot*", "*Diffbot*", "*diffbot*", "*Applebot-Extended*",
+    "*applebot-extended*", "*Scrapy*", "*scrapy*", "*ImagesiftBot*", "*imagesiftbot*",
+    "*YouBot*", "*youbot*", "*cohere-ai*", "*Cohere-AI*", "*cohere-training-data-crawler*",
+    "*Cohere-Training-Data-Crawler*", "*AI2Bot*", "*Ai2Bot*", "*ai2bot*", "*Timpibot*",
+    "*timpibot*", "*omgilibot*", "*Omgilibot*", "*Webzio-Extended*", "*webzio-extended*",
+    "*DeepSeekBot*", "*deepseekbot*", "*PanguBot*", "*pangubot*", "*ChatGPT-User*",
+    "*chatgpt-user*", "*OAI-SearchBot*", "*oai-searchbot*", "*Claude-Web*", "*claude-web*",
+    "*Claude-User*", "*claude-user*", "*Claude-SearchBot*", "*claude-searchbot*", "*meta-externalfetcher*",
+    "*Meta-ExternalFetcher*", "*PerplexityBot*", "*perplexitybot*",
+]
+
+
+def build_scraper_bypass_rules() -> List[Dict[str, Any]]:
+    rules: List[Dict[str, Any]] = []
+    # Pack 5 PatternMatches per Trigger and up to 5 Triggers (25 patterns) per Edge Rule.
+    chunks = [
+        SCRAPER_BYPASS_UA_PATTERNS[i : i + 25]
+        for i in range(0, len(SCRAPER_BYPASS_UA_PATTERNS), 25)
+    ]
+    for idx, chunk in enumerate(chunks, start=1):
+        triggers = [
+            {
+                "Type": 1,  # RequestHeader
+                "PatternMatchingType": 0,  # MatchAny
+                "Parameter1": "User-Agent",
+                "PatternMatches": chunk[j : j + 5],
+            }
+            for j in range(0, len(chunk), 5)
+        ]
+        rules.append(
+            {
+                "Description": f"divine-router: bypass cache for scraper/assistant UAs (part {idx})",
+                "Enabled": True,
+                "ActionType": 3,  # OverrideCacheTime
+                "ActionParameter1": "0",
+                "ExtraActions": [
+                    {
+                        "ActionType": 5,  # SetResponseHeader
+                        "ActionParameter1": "Cache-Control",
+                        "ActionParameter2": "private, no-store",
+                    }
+                ],
+                "TriggerMatchingType": 0,  # MatchAny
+                "Triggers": triggers,
+            }
+        )
+    return rules
+
+
 def configure_api_pull_zone(
     client: BunnyClient,
     pull_zone_id: int,
@@ -157,27 +219,19 @@ def configure_api_pull_zone(
     existing_rules = {r.get("Description"): r for r in (pz.get("EdgeRules") or [])}
 
     desired_rules: List[Dict[str, Any]] = [
+        *build_scraper_bypass_rules(),
         {
             "Description": "divine-router: bypass cache when Authorization header is present",
             "Enabled": True,
             "ActionType": 3,  # OverrideCacheTime
             "ActionParameter1": "0",
-            "TriggerMatchingType": 0,  # MatchAny
-            "Triggers": [
+            "ExtraActions": [
                 {
-                    "Type": 1,  # RequestHeader
-                    "PatternMatchingType": 0,  # MatchAny
-                    "Parameter1": "Authorization",
-                    "PatternMatches": ["*"],
+                    "ActionType": 5,  # SetResponseHeader
+                    "ActionParameter1": "Cache-Control",
+                    "ActionParameter2": "private, no-store",
                 }
             ],
-        },
-        {
-            "Description": "divine-router: mark Authorization responses private no-store",
-            "Enabled": True,
-            "ActionType": 5,  # SetResponseHeader
-            "ActionParameter1": "Cache-Control",
-            "ActionParameter2": "private, no-store",
             "TriggerMatchingType": 0,  # MatchAny
             "Triggers": [
                 {
@@ -193,22 +247,13 @@ def configure_api_pull_zone(
             "Enabled": True,
             "ActionType": 3,  # OverrideCacheTime
             "ActionParameter1": "0",
-            "TriggerMatchingType": 0,  # MatchAny
-            "Triggers": [
+            "ExtraActions": [
                 {
-                    "Type": 1,  # RequestHeader
-                    "PatternMatchingType": 0,  # MatchAny
-                    "Parameter1": "X-Pubkey",
-                    "PatternMatches": ["*"],
+                    "ActionType": 5,  # SetResponseHeader
+                    "ActionParameter1": "Cache-Control",
+                    "ActionParameter2": "private, no-store",
                 }
             ],
-        },
-        {
-            "Description": "divine-router: mark X-Pubkey responses private no-store",
-            "Enabled": True,
-            "ActionType": 5,  # SetResponseHeader
-            "ActionParameter1": "Cache-Control",
-            "ActionParameter2": "private, no-store",
             "TriggerMatchingType": 0,  # MatchAny
             "Triggers": [
                 {

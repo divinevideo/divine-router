@@ -72,7 +72,13 @@ class DeployBunnyTests(unittest.TestCase):
         rules = [body for method, path, body in client.calls if path.endswith("/edgerules/addOrUpdate")]
         descriptions = [r["Description"] for r in rules]
         self.assertEqual(len(descriptions), len(set(descriptions)))
+        self.assertLessEqual(len(rules), 20, "Bunny Pull Zones enforce a 20 Edge Rule limit by default")
         for rule in rules:
+            self.assertLessEqual(
+                len(rule["Triggers"]),
+                5,
+                f"Bunny API allows max 5 Triggers per Edge Rule: {rule['Description']}",
+            )
             for trigger in rule["Triggers"]:
                 self.assertLessEqual(
                     len(trigger.get("PatternMatches", [])),
@@ -90,16 +96,29 @@ class DeployBunnyTests(unittest.TestCase):
             "*://*/api/users/*/recommendations/?*preferred_languages*",
             "*://*/api/users/*/recommendations?*seed*",
             "*://*/api/users/*/recommendations/?*seed*",
+            "*GPTBot*",
+            "*gptbot*",
+            "*ClaudeBot*",
+            "*GoogleOther*",
+            "*ChatGPT-User*",
+            "*PerplexityBot*",
         ):
             self.assertIn(route, patterns)
-        header_triggers = [
-            (r["ActionType"], r["ActionParameter1"], t.get("Parameter1"))
-            for r in rules
-            for t in r["Triggers"]
-            if t.get("Type") == 1
-        ]
-        self.assertIn((3, "0", "X-Pubkey"), header_triggers)
-        self.assertIn((5, "Cache-Control", "X-Pubkey"), header_triggers)
+        header_actions = []
+        for r in rules:
+            actions = [(r["ActionType"], r["ActionParameter1"])] + [
+                (ea["ActionType"], ea["ActionParameter1"]) for ea in r.get("ExtraActions", [])
+            ]
+            for t in r["Triggers"]:
+                if t.get("Type") == 1:
+                    for action_type, param in actions:
+                        header_actions.append((action_type, param, t.get("Parameter1")))
+        self.assertIn((3, "0", "Authorization"), header_actions)
+        self.assertIn((5, "Cache-Control", "Authorization"), header_actions)
+        self.assertIn((3, "0", "X-Pubkey"), header_actions)
+        self.assertIn((5, "Cache-Control", "X-Pubkey"), header_actions)
+        self.assertIn((3, "0", "User-Agent"), header_actions)
+        self.assertIn((5, "Cache-Control", "User-Agent"), header_actions)
 
 
 if __name__ == "__main__":

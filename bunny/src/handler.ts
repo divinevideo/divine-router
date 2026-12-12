@@ -223,6 +223,15 @@ function replaceOrAppendStaleIfError(headerValue: string, seconds: number): stri
   return replaceOrAppendDirective(headerValue, "stale-if-error", seconds);
 }
 
+function hasUnsupportedSharedCacheVary(headers: Headers): boolean {
+  const vary = headers.get("vary");
+  if (!vary) return false;
+  return vary
+    .split(",")
+    .map((part) => part.trim().toLowerCase())
+    .some((name) => name === "*" || name === CLIENT_CLASS_HEADER || name === "user-agent");
+}
+
 /**
  * Applies divine-router's cache contract onto a proxied origin Response so a
  * fronting Bunny Pull Zone (or downstream cache) mirrors Fastly Compute's
@@ -253,16 +262,19 @@ export function applyResponseCachePolicy(
   const edgeControl = headers.get("cdn-cache-control");
 
   const setsCookie = headers.has("set-cookie");
-  if (isExplicitlyUncacheable || setsCookie) {
+  const variesOnClientClass = hasUnsupportedSharedCacheVary(headers);
+  if (isExplicitlyUncacheable || setsCookie || variesOnClientClass) {
     // Never upgrade an origin private/no-store/no-cache response to publicly cacheable,
     // and ensure Cache-Control itself is uncacheable even if only Surrogate-Control was.
-    // Do not rely on a cache understanding CDN-Cache-Control to protect a cookie.
+    // Bunny Pull Zones ignore origin Vary headers, so responses varying on
+    // X-Divine-Client-Class, User-Agent, or * must not enter the shared edge cache
+    // (otherwise a crawler's OG HTML could be served to browsers or vice versa).
     headers.set("cdn-cache-control", "no-store");
     const existingCc = headers.get("cache-control") ?? "";
-    const needsClientNoStore = setsCookie ||
+    const needsClientNoStore = setsCookie || variesOnClientClass ||
       !/\b(?:private|no-store|no-cache)\b/i.test(existingCc);
     if (needsClientNoStore) {
-      headers.set("cache-control", "no-store");
+      headers.set("cache-control", variesOnClientClass ? "private, no-store" : "no-store");
     }
     headers.delete("surrogate-control");
     return new Response(response.body, {
