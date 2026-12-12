@@ -262,6 +262,42 @@ Deno.test("LNURL-pay backend uses names.divine.video, passes uncached, and rewri
   assertEquals(res.headers.get("access-control-allow-origin"), "*");
 });
 
+Deno.test("Bunny middleware forwards LNURL-pay HEAD and keeps origin errors uncached", async () => {
+  const { onOriginRequest, onOriginResponse } = createPullZoneMiddleware();
+  const pathAndQuery = "/.well-known/lnurlp/alice?example=1";
+  const request = await onOriginRequest({
+    request: new Request(`https://divine.video${pathAndQuery}`, {
+      method: "HEAD",
+    }),
+  });
+  if (!(request instanceof Request)) {
+    throw new Error("LNURL-pay discovery should be forwarded");
+  }
+  assertEquals(request.url, `https://${NAME_SERVER_BACKEND_HOST}${pathAndQuery}`);
+  assertEquals(request.method, "HEAD");
+  assertEquals(request.headers.get("host"), NAME_SERVER_BACKEND_HOST);
+  assertEquals(request.headers.get("x-original-host"), "divine.video");
+
+  const response = await onOriginResponse({
+    request,
+    response: new Response(null, {
+      status: 404,
+      headers: {
+        "cache-control": "public, max-age=60",
+        "cdn-cache-control": "public, max-age=60",
+        "surrogate-control": "max-age=60",
+        "access-control-allow-origin": "*",
+      },
+    }),
+  });
+  assertEquals(response.status, 404);
+  assertEquals(response.body, null);
+  assertEquals(response.headers.get("cache-control"), "no-store");
+  assertEquals(response.headers.get("cdn-cache-control"), "no-store");
+  assertEquals(response.headers.get("surrogate-control"), null);
+  assertEquals(response.headers.get("access-control-allow-origin"), "*");
+});
+
 Deno.test("NIP-05 response builder covers subdomain, relays, inactive, not found, case", () => {
   const user = makeActiveUser("abc123pubkey");
   assertEquals(buildNip05Response("_", user), { names: { _: "abc123pubkey" } });
