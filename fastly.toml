@@ -42,6 +42,9 @@ service_id = "76fTayX6mBKa8faLeZ1fet"
     [local_server.backends.link_shortener]
       url = "https://vaguely-robust-ant.edgecompute.app"
 
+    [local_server.backends.name_server]
+      url = "https://names.divine.video"
+
   [local_server.kv_stores]
 
     [local_server.kv_stores.usernames]
@@ -93,6 +96,10 @@ service_id = "76fTayX6mBKa8faLeZ1fet"
 
     [setup.backends.link_shortener]
       address = "vaguely-robust-ant.edgecompute.app"
+      port = 443
+
+    [setup.backends.name_server]
+      address = "names.divine.video"
       port = 443
 
   [setup.kv_stores]

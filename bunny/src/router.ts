@@ -10,6 +10,7 @@ export const MOBILE_API_BACKEND = "mobile_api" as const;
 export const SOUND_PROXY_BACKEND = "sound_proxy" as const;
 export const ACTIVITYPUB_BACKEND = "activitypub_gateway" as const;
 export const SHORTENER_BACKEND = "link_shortener" as const;
+export const NAME_SERVER_BACKEND = "name_server" as const;
 
 export type BackendName =
   | typeof MAIN_BACKEND
@@ -20,7 +21,8 @@ export type BackendName =
   | typeof MOBILE_API_BACKEND
   | typeof SOUND_PROXY_BACKEND
   | typeof ACTIVITYPUB_BACKEND
-  | typeof SHORTENER_BACKEND;
+  | typeof SHORTENER_BACKEND
+  | typeof NAME_SERVER_BACKEND;
 
 export const MAIN_BACKEND_HOST = "inherently-ethical-gelding.edgecompute.app";
 export const BLOSSOM_BACKEND_HOST = "separately-robust-roughy.edgecompute.app";
@@ -31,8 +33,10 @@ export const MOBILE_API_BACKEND_HOST = "api-relay-prod.divine.video";
 export const SOUND_PROXY_BACKEND_HOST = "sounds.divine.video";
 export const ACTIVITYPUB_BACKEND_HOST = "divine-activity-pub.protestnet.workers.dev";
 export const SHORTENER_BACKEND_HOST = "vaguely-robust-ant.edgecompute.app";
+export const NAME_SERVER_BACKEND_HOST = "names.divine.video";
 
 export const CANONICAL_API_HOST = "api.divine.video";
+export const CANONICAL_LNURLP_HOST = "divine.video";
 export const CANONICAL_WEBFINGER_DOMAIN = "divine.video";
 export const STRICT_TV_POLICY_HEADER = "x-divine-tv-policy";
 export const STRICT_TV_POLICY = "strict-v1";
@@ -172,6 +176,44 @@ export function isShortLinkRoute(host: string, path: string): boolean {
   );
 }
 
+export function isLnurlpPath(path: string): boolean {
+  const prefix = "/.well-known/lnurlp/";
+  if (!path.startsWith(prefix)) {
+    return false;
+  }
+  const rawName = path.slice(prefix.length);
+  if (rawName.length === 0 || rawName.includes("/")) {
+    return false;
+  }
+  const decoded = decodeApiPath(rawName);
+  if (
+    decoded.length === 0 ||
+    decoded === "." ||
+    decoded === ".." ||
+    decoded.includes("/") ||
+    decoded.includes("\\")
+  ) {
+    return false;
+  }
+  for (let i = 0; i < decoded.length; i++) {
+    const code = decoded.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function isLnurlpRoute(host: string, method: string, path: string): boolean {
+  const hostname = stripPort(host).toLowerCase();
+  const upperMethod = method.toUpperCase();
+  return (
+    hostname === CANONICAL_LNURLP_HOST &&
+    (upperMethod === "GET" || upperMethod === "HEAD" || upperMethod === "OPTIONS") &&
+    isLnurlpPath(path)
+  );
+}
+
 function isMinorReviewCaseActionPath(path: string, action: string): boolean {
   const prefix = "/v1/minor-review-cases/";
   if (!path.startsWith(prefix) || !path.endsWith(action)) {
@@ -292,6 +334,8 @@ export function backendHostFor(backend: BackendName | string): string {
       return ACTIVITYPUB_BACKEND_HOST;
     case SHORTENER_BACKEND:
       return SHORTENER_BACKEND_HOST;
+    case NAME_SERVER_BACKEND:
+      return NAME_SERVER_BACKEND_HOST;
     default:
       return MAIN_BACKEND_HOST;
   }
@@ -304,6 +348,10 @@ export function routeDecisionFor(host: string, method: string, path: string): Ro
 
   if (isShortLinkRoute(host, path)) {
     return { kind: "Passthrough", backend: SHORTENER_BACKEND };
+  }
+
+  if (isLnurlpRoute(host, method, path)) {
+    return { kind: "Passthrough", backend: NAME_SERVER_BACKEND };
   }
 
   const hostnameOnly = stripPort(host);
@@ -444,7 +492,8 @@ export function passthroughCacheMode(
   if (
     backend === MOBILE_API_BACKEND ||
     backend === SOUND_PROXY_BACKEND ||
-    backend === SHORTENER_BACKEND
+    backend === SHORTENER_BACKEND ||
+    backend === NAME_SERVER_BACKEND
   ) {
     return { kind: "Pass" };
   }

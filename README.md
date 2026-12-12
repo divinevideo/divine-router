@@ -26,6 +26,9 @@ published on its own as a Fastly Compute service, independent of
   subdomains for users whose ATProto state is ready.
 - **ActivityPub passthrough** — forwards `/ap`, `/ap/*`, and nodeinfo paths on the
   apex to the ActivityPub gateway.
+- **LNURL-pay passthrough** — forwards `GET`/`HEAD`/`OPTIONS /.well-known/lnurlp/<name>`
+  on `divine.video` to `names.divine.video` (`divine-name-server`) for Lightning
+  address discovery.
 - **Edge caching** — bypasses cache for `/.well-known/*`, ActivityPub, and WebSocket
   traffic, and applies a short cacheable TTL to public API GET requests.
 
@@ -36,6 +39,8 @@ Host classification happens in `classify_host`. Requests are handled in this ord
 ### Apex domains (`divine.video`, `dvines.org`)
 
 - `GET /.well-known/webfinger` — answered at the edge from the username KV.
+- `GET`/`HEAD`/`OPTIONS /.well-known/lnurlp/<name>` (on `divine.video` only, single
+  path segment) — forwarded uncached to the `name_server` backend (`names.divine.video`).
 - `/ap`, `/ap/*`, `/.well-known/nodeinfo`, `/nodeinfo`, `/nodeinfo/*` — forwarded to
   the ActivityPub gateway backend.
 - Everything else — passthrough to the main site backend.
@@ -150,6 +155,7 @@ Backends are declared in `fastly.toml` for both the local server and Fastly setu
 | `mobile_api` | Mobile-facing moderation and support identity API |
 | `sound_proxy` | Sound library API (`sounds.divine.video`, a Cloudflare Worker) |
 | `activitypub_gateway` | ActivityPub gateway worker |
+| `name_server` | Name server worker (`names.divine.video`) for `divine.video/.well-known/lnurlp/<name>` |
 
 On `api.divine.video`, the router sends only these public client contracts to
 `mobile_api`; all other API traffic stays on Funnelcake:
