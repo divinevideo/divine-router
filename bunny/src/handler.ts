@@ -4,11 +4,14 @@
 import {
   applyPassthroughHeaders,
   backendHostFor,
+  blockedScraperResponse,
   buildAtprotoDidResponse,
   buildNip05Response,
   buildUsernameNotFoundResponse,
   buildWebFingerJrd,
   candidateCacheAction,
+  classifyClientClass,
+  CLIENT_CLASS_HEADER,
   EDGE_STALE_IF_ERROR_SECS,
   isStrictTvApiRequest,
   MAIN_BACKEND,
@@ -21,6 +24,7 @@ import {
   passthroughHeaders,
   retiredSystemResponse,
   routeDecisionFor,
+  shouldBlockScraperForHost,
   shouldNormalizeAcceptEncoding,
   staleIfErrorOverrideSecs,
   STRICT_TV_MAX_AGE_SECS,
@@ -143,6 +147,10 @@ function buildUpstreamHeaders(
 
   if (strictTv) {
     headers.delete(STRICT_TV_POLICY_HEADER);
+  }
+  headers.delete(CLIENT_CLASS_HEADER);
+  if (backend === MAIN_BACKEND) {
+    headers.set(CLIENT_CLASS_HEADER, classifyClientClass(incoming.headers.get("user-agent")));
   }
 
   if (shouldNormalizeAcceptEncoding(cacheMode, backend, originalHost, path)) {
@@ -421,6 +429,7 @@ async function handleUsernameRequest(
     headers.delete("upgrade");
     headers.set("host", MAIN_BACKEND_HOST);
     headers.set("x-original-host", originalHost);
+    headers.set(CLIENT_CLASS_HEADER, classifyClientClass(request.headers.get("user-agent")));
     const targetUrl = upstreamUrlFor(MAIN_BACKEND, url, config);
     const method = request.method.toUpperCase();
     const profileResponse = await fetcher(targetUrl, {
@@ -544,6 +553,10 @@ export function createRouterHandler(
     const method = request.method.toUpperCase();
     const path = url.pathname;
 
+    if (shouldBlockScraperForHost(originalHost, method, path, request.headers.get("user-agent"))) {
+      return blockedScraperResponse();
+    }
+
     const decision = routeDecisionFor(originalHost, method, path);
     switch (decision.kind) {
       case "RetiredSystem":
@@ -657,6 +670,10 @@ export function createPullZoneMiddleware(config: RouterConfig = {}) {
     const method = request.method.toUpperCase();
     const path = url.pathname;
 
+    if (shouldBlockScraperForHost(originalHost, method, path, request.headers.get("user-agent"))) {
+      return blockedScraperResponse();
+    }
+
     const decision = routeDecisionFor(originalHost, method, path);
     if (decision.kind === "RetiredSystem") {
       return retiredSystemResponse();
@@ -691,6 +708,7 @@ export function createPullZoneMiddleware(config: RouterConfig = {}) {
       headers.delete("upgrade");
       headers.set("host", MAIN_BACKEND_HOST);
       headers.set("x-original-host", originalHost);
+      headers.set(CLIENT_CLASS_HEADER, classifyClientClass(request.headers.get("user-agent")));
       headers.set(ROUTER_HOP_HEADER, hopToken);
       return new Request(upstreamUrlFor(MAIN_BACKEND, url, config), {
         method,
