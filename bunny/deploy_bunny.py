@@ -220,7 +220,7 @@ def configure_api_pull_zone(
             ],
         },
         {
-            "Description": "divine-router: bypass cache for caller-specific recommendations",
+            "Description": "divine-router: bypass cache for caller-specific recommendations (part 1)",
             "Enabled": True,
             "ActionType": 3,  # OverrideCacheTime
             "ActionParameter1": "0",
@@ -233,6 +233,21 @@ def configure_api_pull_zone(
                         "*://*/api/users/*/recommendations?*followed_hashtags*",
                         "*://*/api/users/*/recommendations/?*followed_hashtags*",
                         "*://*/api/users/*/recommendations?*preferred_languages*",
+                    ],
+                }
+            ],
+        },
+        {
+            "Description": "divine-router: bypass cache for caller-specific recommendations (part 2)",
+            "Enabled": True,
+            "ActionType": 3,  # OverrideCacheTime
+            "ActionParameter1": "0",
+            "TriggerMatchingType": 0,  # MatchAny
+            "Triggers": [
+                {
+                    "Type": 0,  # Url
+                    "PatternMatchingType": 0,  # MatchAny
+                    "PatternMatches": [
                         "*://*/api/users/*/recommendations/?*preferred_languages*",
                         "*://*/api/users/*/recommendations?*seed*",
                         "*://*/api/users/*/recommendations/?*seed*",
@@ -308,7 +323,7 @@ def configure_api_pull_zone(
             ],
         },
         {
-            "Description": "divine-router: bypass cache for exact mobile API routes",
+            "Description": "divine-router: bypass cache for exact mobile API routes (part 1)",
             "Enabled": True,
             "ActionType": 3,  # OverrideCacheTime
             "ActionParameter1": "0",
@@ -323,6 +338,21 @@ def configure_api_pull_zone(
                         "*://*/v1/minor-review-cases/greenlight",
                         "*://*/v1/minor-review-cases/greenlight?*",
                         "*://*/v1/minor-review-cases/*/parent-contact",
+                    ],
+                },
+            ],
+        },
+        {
+            "Description": "divine-router: bypass cache for exact mobile API routes (part 2)",
+            "Enabled": True,
+            "ActionType": 3,  # OverrideCacheTime
+            "ActionParameter1": "0",
+            "TriggerMatchingType": 0,  # MatchAny
+            "Triggers": [
+                {
+                    "Type": 0,  # Url
+                    "PatternMatchingType": 0,  # MatchAny
+                    "PatternMatches": [
                         "*://*/v1/minor-review-cases/*/parent-contact?*",
                         "*://*/v1/minor-review-cases/*/parent-consent",
                         "*://*/v1/minor-review-cases/*/parent-consent?*",
@@ -333,7 +363,7 @@ def configure_api_pull_zone(
             ],
         },
         {
-            "Description": "divine-router: bypass cache for short links (/l)",
+            "Description": "divine-router: bypass cache for short links (/l apex)",
             "Enabled": True,
             "ActionType": 3,  # OverrideCacheTime
             "ActionParameter1": "0",
@@ -346,6 +376,21 @@ def configure_api_pull_zone(
                         "*://divine.video/l",
                         "*://divine.video/l?*",
                         "*://divine.video/l/*",
+                    ],
+                },
+            ],
+        },
+        {
+            "Description": "divine-router: bypass cache for short links (/l www)",
+            "Enabled": True,
+            "ActionType": 3,  # OverrideCacheTime
+            "ActionParameter1": "0",
+            "TriggerMatchingType": 0,  # MatchAny
+            "Triggers": [
+                {
+                    "Type": 0,  # Url
+                    "PatternMatchingType": 0,  # MatchAny
+                    "PatternMatches": [
                         "*://www.divine.video/l",
                         "*://www.divine.video/l?*",
                         "*://www.divine.video/l/*",
@@ -354,7 +399,7 @@ def configure_api_pull_zone(
             ],
         },
         {
-            "Description": "divine-router: bypass cache for short links (/api/links)",
+            "Description": "divine-router: bypass cache for short links (/api/links apex)",
             "Enabled": True,
             "ActionType": 3,  # OverrideCacheTime
             "ActionParameter1": "0",
@@ -367,6 +412,21 @@ def configure_api_pull_zone(
                         "*://divine.video/api/links",
                         "*://divine.video/api/links?*",
                         "*://divine.video/api/links/*",
+                    ],
+                },
+            ],
+        },
+        {
+            "Description": "divine-router: bypass cache for short links (/api/links www)",
+            "Enabled": True,
+            "ActionType": 3,  # OverrideCacheTime
+            "ActionParameter1": "0",
+            "TriggerMatchingType": 0,  # MatchAny
+            "Triggers": [
+                {
+                    "Type": 0,  # Url
+                    "PatternMatchingType": 0,  # MatchAny
+                    "PatternMatches": [
                         "*://www.divine.video/api/links",
                         "*://www.divine.video/api/links?*",
                         "*://www.divine.video/api/links/*",

@@ -72,6 +72,13 @@ class DeployBunnyTests(unittest.TestCase):
         rules = [body for method, path, body in client.calls if path.endswith("/edgerules/addOrUpdate")]
         descriptions = [r["Description"] for r in rules]
         self.assertEqual(len(descriptions), len(set(descriptions)))
+        for rule in rules:
+            for trigger in rule["Triggers"]:
+                self.assertLessEqual(
+                    len(trigger.get("PatternMatches", [])),
+                    5,
+                    f"Bunny API allows max 5 PatternMatches per trigger: {rule['Description']}",
+                )
         patterns = [p for r in rules for t in r["Triggers"] for p in t.get("PatternMatches", [])]
         for route in (
             "*://*/v1/account/moderation-status?*",
