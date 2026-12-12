@@ -134,10 +134,19 @@ SCRAPER_BYPASS_UA_TOKENS = [
     "meta-externalfetcher", "perplexitybot",
 ]
 
+# Keep in sync with the search and social client classes in bunny/src/router.ts.
+CLIENT_CLASS_UA_TOKENS = [
+    "googlebot", "bingbot", "yandexbot", "duckduckbot", "baiduspider", "applebot",
+    "facebookexternalhit", "twitterbot", "linkedinbot", "slackbot", "discordbot",
+    "telegrambot", "whatsapp", "signal", "embedly", "quora link preview",
+    "showyoubot", "outbrain", "pinterestbot", "pinterest/0.", "vkshare",
+    "w3c_validator", "facebot", "ia_archiver",
+]
 
-def scraper_bypass_pattern(token: str) -> str:
+
+def user_agent_pattern(token: str) -> str:
     # Bunny runs Lua string.find for pattern: conditions. Match case-insensitively
-    # anywhere in the header; only the router decides whether to block.
+    # anywhere in the header.
     # https://bunny.net/docs/cdn/edge-rules/pattern-matching
     return "pattern:" + "".join(
         f"[{c}{c.upper()}]" if "a" <= c <= "z" else f"%{c}" if c in "^$()%.[]*+-?" else c
@@ -145,9 +154,11 @@ def scraper_bypass_pattern(token: str) -> str:
     )
 
 
-def build_scraper_bypass_rules() -> List[Dict[str, Any]]:
+def build_user_agent_rules(
+    tokens: List[str], description: str, action: Dict[str, Any]
+) -> List[Dict[str, Any]]:
     rules: List[Dict[str, Any]] = []
-    patterns = [scraper_bypass_pattern(token) for token in SCRAPER_BYPASS_UA_TOKENS]
+    patterns = [user_agent_pattern(token) for token in tokens]
     # Pack 5 PatternMatches per Trigger and up to 5 Triggers (25 patterns) per Edge Rule.
     chunks = [patterns[i : i + 25] for i in range(0, len(patterns), 25)]
     for idx, chunk in enumerate(chunks, start=1):
@@ -162,22 +173,33 @@ def build_scraper_bypass_rules() -> List[Dict[str, Any]]:
         ]
         rules.append(
             {
-                "Description": f"divine-router: bypass cache for scraper/assistant UAs (part {idx})",
+                "Description": f"divine-router: {description} (part {idx})",
                 "Enabled": True,
-                "ActionType": 3,  # OverrideCacheTime
-                "ActionParameter1": "0",
-                "ExtraActions": [
-                    {
-                        "ActionType": 5,  # SetResponseHeader
-                        "ActionParameter1": "Cache-Control",
-                        "ActionParameter2": "private, no-store",
-                    }
-                ],
+                **action,
                 "TriggerMatchingType": 0,  # MatchAny
                 "Triggers": triggers,
             }
         )
     return rules
+
+
+def build_scraper_bypass_rules() -> List[Dict[str, Any]]:
+    return build_user_agent_rules(
+        SCRAPER_BYPASS_UA_TOKENS,
+        "bypass cache for scraper/assistant UAs",
+        {
+            "ActionType": 3,  # OverrideCacheTime
+            "ActionParameter1": "0",
+            "ExtraActions": [
+                {"ActionType": 34},  # DisableRequestCoalescing
+                {
+                    "ActionType": 5,  # SetResponseHeader
+                    "ActionParameter1": "Cache-Control",
+                    "ActionParameter2": "private, no-store",
+                },
+            ],
+        },
+    )
 
 
 def configure_api_pull_zone(
@@ -217,6 +239,12 @@ def configure_api_pull_zone(
 
     desired_rules: List[Dict[str, Any]] = [
         *build_scraper_bypass_rules(),
+        # The response's no-store policy does not separate in-flight requests.
+        *build_user_agent_rules(
+            CLIENT_CLASS_UA_TOKENS,
+            "disable request coalescing for search and social UAs",
+            {"ActionType": 34},  # DisableRequestCoalescing
+        ),
         {
             "Description": "divine-router: bypass cache when Authorization header is present",
             "Enabled": True,

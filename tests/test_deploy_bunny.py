@@ -100,8 +100,8 @@ class DeployBunnyTests(unittest.TestCase):
             self.assertIn(route, patterns)
         header_actions = []
         for r in rules:
-            actions = [(r["ActionType"], r["ActionParameter1"])] + [
-                (ea["ActionType"], ea["ActionParameter1"]) for ea in r.get("ExtraActions", [])
+            actions = [(r["ActionType"], r.get("ActionParameter1"))] + [
+                (ea["ActionType"], ea.get("ActionParameter1")) for ea in r.get("ExtraActions", [])
             ]
             for t in r["Triggers"]:
                 if t.get("Type") == 1:
@@ -113,24 +113,37 @@ class DeployBunnyTests(unittest.TestCase):
         self.assertIn((5, "Cache-Control", "X-Pubkey"), header_actions)
         self.assertIn((3, "0", "User-Agent"), header_actions)
         self.assertIn((5, "Cache-Control", "User-Agent"), header_actions)
+        self.assertIn((34, None, "User-Agent"), header_actions)
 
-    def test_scraper_bypass_patterns_cover_router_policy(self):
+    def assert_router_patterns(self, names, patterns):
         source = (_BUNNY_DIR / "src" / "router.ts").read_text(encoding="utf-8")
         tokens = set()
-        for name in ("BLOCKED_SCRAPER_USER_AGENTS", "ASSISTANT_GUIDE_ONLY_USER_AGENTS"):
+        for name in names:
             match = re.search(rf"const {name}: readonly string\[\] = \[(.*?)\];", source, re.S)
             self.assertIsNotNone(match)
-            tokens.update(re.findall(r'"([a-z0-9_-]+)"', match.group(1)))
-        patterns = [
-            pattern
-            for rule in deploy_bunny.build_scraper_bypass_rules()
+            tokens.update(re.findall(r'"([^"]+)"', match.group(1)))
+        self.assertCountEqual(patterns, [deploy_bunny.user_agent_pattern(t) for t in tokens])
+
+    def test_user_agent_rules_cover_router_policy(self):
+        client = FakeClient(scripts=[{"Id": 1, "Name": "x", "ScriptType": 1}])
+        self.assertEqual(self._run(client, "standalone"), 0)
+        rules = [body for _, path, body in client.calls if path.endswith("/edgerules/addOrUpdate")]
+        ua_rules = [
+            (rule, trigger["PatternMatches"]) for rule in rules
             for trigger in rule["Triggers"]
-            for pattern in trigger["PatternMatches"]
+            if trigger.get("Parameter1") == "User-Agent"
         ]
-        self.assertCountEqual(patterns, [deploy_bunny.scraper_bypass_pattern(t) for t in tokens])
+        self.assert_router_patterns(
+            ("BLOCKED_SCRAPER_USER_AGENTS", "ASSISTANT_GUIDE_ONLY_USER_AGENTS"),
+            [p for rule, patterns in ua_rules if rule["ActionType"] == 3 for p in patterns],
+        )
+        self.assert_router_patterns(
+            ("SEARCH_CRAWLER_PATTERNS", "SOCIAL_CRAWLER_PATTERNS"),
+            [p for rule, patterns in ua_rules if rule["ActionType"] == 34 for p in patterns],
+        )
         self.assertEqual(
-            deploy_bunny.scraper_bypass_pattern("sample-bot2"),
-            "pattern:[sS][aA][mM][pP][lL][eE]%-[bB][oO][tT]2",
+            deploy_bunny.user_agent_pattern("sample-bot/2."),
+            "pattern:[sS][aA][mM][pP][lL][eE]%-[bB][oO][tT]/2%.",
         )
 
 

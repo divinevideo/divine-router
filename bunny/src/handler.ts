@@ -232,6 +232,22 @@ function hasUnsupportedSharedCacheVary(headers: Headers): boolean {
     .some((name) => name === "*" || name === CLIENT_CLASS_HEADER || name === "user-agent");
 }
 
+function uncacheableResponse(response: Response, headers: Headers, cacheControl: string): Response {
+  headers.set("cdn-cache-control", "no-store");
+  headers.set("cache-control", cacheControl);
+  headers.delete("surrogate-control");
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+function protectProfileCacheVariant(response: Response): Response {
+  if (!hasUnsupportedSharedCacheVary(response.headers)) return response;
+  return uncacheableResponse(response, new Headers(response.headers), "private, no-store");
+}
+
 /**
  * Applies divine-router's cache contract onto a proxied origin Response so a
  * fronting Bunny Pull Zone (or downstream cache) mirrors Fastly Compute's
@@ -247,14 +263,11 @@ export function applyResponseCachePolicy(
   if (cacheMode.kind === "Pass") {
     // Unconditionally prevent fronting Bunny Pull Zones and downstream caches
     // from caching pass routes, even if the origin emitted Cache-Control: public.
-    headers.set("cdn-cache-control", "no-store");
-    headers.set("cache-control", options.hasAuthorization ? "private, no-store" : "no-store");
-    headers.delete("surrogate-control");
-    return new Response(response.body, {
-      status: response.status,
-      statusText: response.statusText,
+    return uncacheableResponse(
+      response,
       headers,
-    });
+      options.hasAuthorization ? "private, no-store" : "no-store",
+    );
   }
 
   const { hasSurrogateControl, ttlSecs, isExplicitlyUncacheable } =
@@ -269,19 +282,14 @@ export function applyResponseCachePolicy(
     // Bunny Pull Zones ignore origin Vary headers, so responses varying on
     // X-Divine-Client-Class, User-Agent, or * must not enter the shared edge cache
     // (otherwise a crawler's OG HTML could be served to browsers or vice versa).
-    headers.set("cdn-cache-control", "no-store");
     const existingCc = headers.get("cache-control") ?? "";
     const needsClientNoStore = setsCookie || variesOnClientClass ||
       !/\b(?:private|no-store|no-cache)\b/i.test(existingCc);
-    if (needsClientNoStore) {
-      headers.set("cache-control", variesOnClientClass ? "private, no-store" : "no-store");
-    }
-    headers.delete("surrogate-control");
-    return new Response(response.body, {
-      status: response.status,
-      statusText: response.statusText,
+    return uncacheableResponse(
+      response,
       headers,
-    });
+      variesOnClientClass ? "private, no-store" : needsClientNoStore ? "no-store" : existingCc,
+    );
   }
 
   const isServerError = response.status >= 500 && response.status <= 599;
@@ -450,7 +458,9 @@ async function handleUsernameRequest(
       body: method !== "GET" && method !== "HEAD" ? request.body : undefined,
       redirect: "manual",
     });
-    return withDecodedBodyHeaders(profileResponse, headers.get("accept-encoding"), config);
+    return protectProfileCacheVariant(
+      withDecodedBodyHeaders(profileResponse, headers.get("accept-encoding"), config),
+    );
   }
 
   return buildUsernameNotFoundResponse(username);
@@ -839,6 +849,9 @@ export function createPullZoneMiddleware(config: RouterConfig = {}) {
       return Promise.resolve(
         applyResponseCachePolicy(ctx.response, { kind: "Pass" }, { hasAuthorization }),
       );
+    }
+    if (decision.kind === "Username") {
+      return Promise.resolve(protectProfileCacheVariant(ctx.response));
     }
     if (decision.kind !== "Passthrough") {
       return Promise.resolve(ctx.response);

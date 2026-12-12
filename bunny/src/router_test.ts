@@ -1,7 +1,7 @@
 // ABOUTME: Comprehensive unit and integration test suite for the Bunny Edge Scripting router port.
 // ABOUTME: Mirrors every routing, header, caching, Accept-Encoding, and identity test in src/main.rs.
 
-import { assertEquals, assertMatch } from "@std/assert";
+import { assert, assertEquals, assertMatch } from "@std/assert";
 import {
   ACTIVITYPUB_BACKEND,
   ACTIVITYPUB_BACKEND_HOST,
@@ -1910,6 +1910,42 @@ Deno.test("client class classification stamps X-Divine-Client-Class on MAIN_BACK
 
   assertEquals(seen[0], { host: MAIN_BACKEND_HOST, cls: "search" });
   assertEquals(seen[1], { host: FUNNELCAKE_BACKEND_HOST, cls: null });
+});
+
+Deno.test("both Bunny modes keep class-varied profile responses out of shared caches", async () => {
+  const usernameStore = new MemoryUsernameStore({ alice: { pubkey: "pk", status: "active" } });
+  const middleware = createPullZoneMiddleware({ usernameStore });
+
+  for (const varies of [true, false]) {
+    const originResponse = () =>
+      new Response("profile", {
+        headers: {
+          "cache-control": "public, max-age=300",
+          "surrogate-control": "max-age=300",
+          "vary": varies ? "X-Divine-Client-Class, User-Agent" : "Accept-Encoding",
+        },
+      });
+    const profileRequest = () => new Request("https://alice.divine.video/");
+    const standalone = createRouterHandler({
+      usernameStore,
+      fetcher: () => Promise.resolve(originResponse()),
+    });
+    const upstream = await middleware.onOriginRequest({ request: profileRequest() });
+    assert(upstream instanceof Request);
+    const responses = [
+      await standalone(profileRequest()),
+      await middleware.onOriginResponse({ request: upstream, response: originResponse() }),
+    ];
+    for (const response of responses) {
+      assertEquals(await response.text(), "profile");
+      assertEquals(
+        response.headers.get("cache-control"),
+        varies ? "private, no-store" : "public, max-age=300",
+      );
+      assertEquals(response.headers.get("cdn-cache-control"), varies ? "no-store" : null);
+      assertEquals(response.headers.get("surrogate-control"), varies ? null : "max-age=300");
+    }
+  }
 });
 
 Deno.test("responses varying on X-Divine-Client-Class, User-Agent, or * are marked uncacheable on Bunny", () => {
