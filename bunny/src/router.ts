@@ -424,10 +424,11 @@ export function isRssFeedPath(path: string): boolean {
 }
 
 export function isUserNutzapInfoPath(path: string): boolean {
-  if (path.endsWith("/")) {
+  const pathname = path.split("?", 1)[0];
+  if (!pathname.startsWith("/")) {
     return false;
   }
-  const segments = path.split("/").filter((s) => s.length > 0);
+  const segments = pathname.slice(1).split("/");
   if (segments.length !== 5) {
     return false;
   }

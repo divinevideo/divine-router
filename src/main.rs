@@ -920,14 +920,27 @@ fn should_bypass_cache(host: &str, path: &str) -> bool {
 }
 
 fn is_user_nutzap_info_path(path: &str) -> bool {
-    if path.ends_with('/') {
+    let Some(rest) = path.strip_prefix('/') else {
         return false;
-    }
-    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    };
+    let mut parts = rest.split('/');
     matches!(
-        segments.as_slice(),
-        ["api", "users", pubkey, "events", kind]
-            if !pubkey.is_empty() && percent_decode_path(kind).parse::<u16>() == Ok(10019)
+        (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ),
+        (
+            Some("api"),
+            Some("users"),
+            Some(pubkey),
+            Some("events"),
+            Some(kind),
+            None
+        ) if !pubkey.is_empty() && percent_decode_path(kind).parse::<u16>() == Ok(10019)
     )
 }
 
@@ -2152,7 +2165,6 @@ mod tests {
             format!("/api/users/{pubkey}/events/%31%30%30%31%39"),
             format!("/api/users/{pubkey}/events/1001%39"),
             format!("/api/users/{pubkey}/events/100%319"),
-            format!("//api//users/{pubkey}//events//10019"),
         ];
         for path in &uncacheable_paths {
             assert!(is_user_nutzap_info_path(path), "{path}");
@@ -2188,9 +2200,15 @@ mod tests {
             }
         }
 
-        // Other replaceable kinds and video zaps stay publicly cacheable.
+        // Other replaceable kinds, non-canonical Axum-404 shapes, and video zaps stay publicly cacheable.
         for path in [
             format!("/api/users/{pubkey}/events/10002"),
+            format!("/api/users/{pubkey}/events/%31%30%30%30%32"),
+            format!("/api/users/{pubkey}/events/11019"),
+            format!("/api/users/{pubkey}/events/malformed19"),
+            format!("/api//users/{pubkey}/events/10019"),
+            format!("/api/users/{pubkey}/events/10019/"),
+            format!("/api/users/{pubkey}/events/./10019"),
             format!("/api/videos/{pubkey}/zaps"),
         ] {
             assert!(!is_user_nutzap_info_path(&path), "{path}");

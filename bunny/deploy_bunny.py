@@ -552,17 +552,53 @@ def configure_api_pull_zone(
             "TriggerMatchingType": 0,  # MatchAny
             "Triggers": [
                 {
+                    # Exact single-slash literal 10019 (with optional '+' and leading zeros),
+                    # bare or with a query string. Rejects literal non-10019 kinds such as
+                    # 11019, malformed19, and 10002.
                     "Type": 0,  # Url
                     "PatternMatchingType": 0,  # MatchAny
                     "PatternMatches": [
-                        # Matches every path accepted by is_user_nutzap_info_path /
-                        # isUserNutzapInfoPath: /api/users/{pubkey}/events/{kind}
-                        # (including repeated slashes) where percent-decoded {kind}
-                        # parses as u16 == 10019 (must end in 19, 1%39, %319, or %31%39).
-                        "pattern:^https?://[^/]+/+api/+users/+[^/]+/+events/+[^/]*19$",
-                        "pattern:^https?://[^/]+/+api/+users/+[^/]+/+events/+[^/]*1%%39$",
-                        "pattern:^https?://[^/]+/+api/+users/+[^/]+/+events/+[^/]*%%319$",
-                        "pattern:^https?://[^/]+/+api/+users/+[^/]+/+events/+[^/]*%%31%%39$",
+                        "pattern:^https?://[^/?]+/api/users/[^/?]+/events/%+?0*10019$",
+                        "pattern:^https?://[^/?]+/api/users/[^/?]+/events/%+?0*10019%?",
+                    ],
+                },
+                {
+                    # Percent-encoded 10019 spellings (bare path): restricted to the
+                    # characters that can encode '+', '0', '1', '9' with at least one '%'
+                    # and ending in 19 / 1%39 / %319 / %31%39.
+                    "Type": 0,  # Url
+                    "PatternMatchingType": 0,  # MatchAny
+                    "PatternMatches": [
+                        "pattern:^https?://[^/?]+/api/users/[^/?]+/events/[%+019%%23bB]*%%[23][019bB][%+019%%23bB]*19$",
+                        "pattern:^https?://[^/?]+/api/users/[^/?]+/events/[%+019%%23bB]*1%%39$",
+                        "pattern:^https?://[^/?]+/api/users/[^/?]+/events/[%+019%%23bB]*%%319$",
+                        "pattern:^https?://[^/?]+/api/users/[^/?]+/events/[%+019%%23bB]*%%31%%39$",
+                    ],
+                },
+                {
+                    # Same percent-encoded 10019 spellings when a query string is present.
+                    "Type": 0,  # Url
+                    "PatternMatchingType": 0,  # MatchAny
+                    "PatternMatches": [
+                        "pattern:^https?://[^/?]+/api/users/[^/?]+/events/[%+019%%23bB]*%%[23][019bB][%+019%%23bB]*19%?",
+                        "pattern:^https?://[^/?]+/api/users/[^/?]+/events/[%+019%%23bB]*1%%39%?",
+                        "pattern:^https?://[^/?]+/api/users/[^/?]+/events/[%+019%%23bB]*%%319%?",
+                        "pattern:^https?://[^/?]+/api/users/[^/?]+/events/[%+019%%23bB]*%%31%%39%?",
+                    ],
+                },
+                {
+                    # Bypass cache for any path containing dot-segments (before '?') so raw
+                    # URLs like /api/users/{pk}/events/./10019 or /%2e/ that Deno's WHATWG
+                    # URL parser normalizes to /api/users/{pk}/events/10019 never hit a
+                    # cached response before origin hooks run.
+                    "Type": 0,  # Url
+                    "PatternMatchingType": 0,  # MatchAny
+                    "PatternMatches": [
+                        "pattern:^https?://[^/?]+[^?]*/%.$",
+                        "pattern:^https?://[^/?]+[^?]*/%./",
+                        "pattern:^https?://[^/?]+[^?]*/%.%.$",
+                        "pattern:^https?://[^/?]+[^?]*/%.%./",
+                        "pattern:^https?://[^/?]+[^?]*/%.?%%2[eE]",
                     ],
                 },
             ],
