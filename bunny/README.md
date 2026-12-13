@@ -73,7 +73,7 @@ python3 bunny/deploy_bunny.py --name divine-router-api-middleware --mode middlew
   --env PUBLIC_HOST_OVERRIDE=api.divine.video
 ```
 
-Use a dedicated middleware script per Pull Zone. Publishing updates all attached zones, and the deploy helper manages one Pull Zone at a time. It checks the attachment before updating variables or publishing, then applies the Pull Zone settings and Edge Rules above.
+Use a dedicated middleware script per Pull Zone. Publishing updates every attached zone, and the deploy helper manages one Pull Zone at a time. The helper checks the bundle for the client hook and confirms the attachment before updating variables or publishing. It then applies the Pull Zone settings and Edge Rules above.
 
 For an existing cached standalone setup, use a middleware Pull Zone before moving API traffic to this revision. Standalone deployments are for direct script endpoints.
 

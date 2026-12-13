@@ -24,6 +24,7 @@ Examples:
 import argparse
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -595,6 +596,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"error: bundle not found: {bundle_path}", file=sys.stderr)
         return 2
     code = bundle_path.read_text(encoding="utf-8")
+    if args.mode == "middleware" and not re.search(r"\.onClientRequest\s*\(", code):
+        print("error: middleware bundle has no client hook; rebuild with deno task bundle:middleware", file=sys.stderr)
+        return 2
     env_vars = dict(args.env or [])
 
     client = BunnyClient(load_api_key())

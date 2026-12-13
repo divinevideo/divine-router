@@ -56,9 +56,14 @@ class DeployBunnyTests(unittest.TestCase):
             }),
         ])
 
-    def _run(self, client, mode):
+    def _run(self, client, mode, code=None):
+        if code is None:
+            code = (
+                "BunnySDK.net.http.servePullZone().onClientRequest(ctx => ctx.request)"
+                if mode == "middleware" else "export default {}"
+            )
         with tempfile.NamedTemporaryFile("w", suffix=".js") as bundle:
-            bundle.write("export default {}")
+            bundle.write(code)
             bundle.flush()
             with mock.patch.object(deploy_bunny, "load_api_key", return_value="k"), mock.patch.object(
                 deploy_bunny, "BunnyClient", return_value=client
@@ -69,6 +74,12 @@ class DeployBunnyTests(unittest.TestCase):
         client = FakeClient(scripts=[{"Id": 1, "Name": "x", "ScriptType": 1}])
         self.assertEqual(self._run(client, "middleware"), 2)
         self.assertFalse(any(path.endswith("/code") for _, path, _ in client.calls))
+
+    def test_refuses_stale_middleware_bundle_before_api_calls(self):
+        client = FakeClient(scripts=[{"Id": 1, "Name": "x", "ScriptType": 2}])
+        stale_bundle = "BunnySDK.net.http.servePullZone().onOriginRequest(ctx => ctx.request)"
+        self.assertEqual(self._run(client, "middleware", code=stale_bundle), 2)
+        self.assertEqual(client.calls, [])
 
     def test_standalone_deploys_without_a_pull_zone(self):
         client = FakeClient(scripts=[{"Id": 1, "Name": "x", "ScriptType": 1}], linked_pull_zones=[])
