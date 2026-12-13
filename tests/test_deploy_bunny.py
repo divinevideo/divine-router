@@ -17,13 +17,13 @@ _SPEC.loader.exec_module(deploy_bunny)
 
 
 class FakeClient:
-    def __init__(self, scripts=None, pull_zone=None, variables=None, apply_pull_zone_updates=True,
+    def __init__(self, scripts=None, pull_zone=None, variables=None, ignored_pull_zone_fields=(),
                  linked_pull_zones=None):
         self.scripts = scripts or []
         self.pull_zone = pull_zone or {"Id": 7, "Hostnames": [], "EdgeRules": []}
         self.variables = variables or []
         self.calls = []
-        self.apply_pull_zone_updates = apply_pull_zone_updates
+        self.ignored_pull_zone_fields = ignored_pull_zone_fields
         self.linked_pull_zones = [{"Id": 7}] if linked_pull_zones is None else linked_pull_zones
 
     def request(self, method, path, body=None):
@@ -32,8 +32,10 @@ class FakeClient:
             return {"Items": self.scripts}
         if method == "GET" and path.startswith("/compute/script/"):
             return {"Id": 1, "Name": "x", "EdgeScriptVariables": self.variables, "LinkedPullZones": self.linked_pull_zones}
-        if method == "POST" and path == "/pullzone/7" and self.apply_pull_zone_updates:
-            self.pull_zone.update(body)
+        if method == "POST" and path == "/pullzone/7":
+            self.pull_zone.update(
+                {key: value for key, value in body.items() if key not in self.ignored_pull_zone_fields}
+            )
         if method == "GET" and path.startswith("/pullzone/"):
             return self.pull_zone
         return {}
@@ -182,23 +184,25 @@ class DeployBunnyTests(unittest.TestCase):
             "Description": "divine-router: bypass cache for user nutzap info (kind 10019)",
             "Guid": "legacy-nutzap-rule",
         }
-        for applied in (True, False):
-            with self.subTest(pre_cache_update_applied=applied):
+        for ignored in ((), ("EdgeScriptExecutionPhase",), ("MiddlewareScriptId",)):
+            with self.subTest(ignored_pull_zone_fields=ignored):
                 client = FakeClient(
                     scripts=[{"Id": 1, "Name": "x", "ScriptType": 2}],
                     pull_zone={"Id": 7, "Hostnames": [], "EdgeRules": [legacy_rule]},
-                    apply_pull_zone_updates=applied,
+                    ignored_pull_zone_fields=ignored,
                 )
-                self.assertEqual(self._run(client, "middleware"), 0 if applied else 2)
+                self.assertEqual(self._run(client, "middleware"), 2 if ignored else 0)
                 removed = ("DELETE", "/pullzone/7/edgerules/legacy-nutzap-rule", None)
-                if applied:
-                    self.assertLess(
-                        client.calls.index(("GET", "/pullzone/7", None)),
-                        client.calls.index(removed),
-                    )
-                else:
+                if ignored:
                     self.assertNotIn(removed, client.calls)
                     self.assertFalse(any(path.endswith("/edgerules/addOrUpdate") for _, path, _ in client.calls))
+                else:
+                    updated_at = next(
+                        i for i, (method, path, _) in enumerate(client.calls)
+                        if method == "POST" and path == "/pullzone/7"
+                    )
+                    read_back_at = client.calls.index(("GET", "/pullzone/7", None), updated_at + 1)
+                    self.assertLess(read_back_at, client.calls.index(removed))
 
 
 if __name__ == "__main__":
