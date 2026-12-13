@@ -5,14 +5,14 @@
 """Deploy divine-router to Bunny Edge Scripting (Standalone or Pull Zone Middleware).
 
 Examples:
-    # Deploy Standalone Edge Script for api.divine.video staging evaluation:
+    # Publish a Standalone Edge Script for dashboard preview:
     python3 bunny/deploy_bunny.py \\
         --name divine-router-api-standalone \\
         --mode standalone \\
         --bundle bunny/dist/standalone.js \\
         --env PUBLIC_HOST_OVERRIDE=api.divine.video
 
-    # Deploy Pull Zone Middleware Edge Script (cache HITs cost $0 compute):
+    # Deploy Pull Zone Middleware with the payment cache decision before lookup:
     python3 bunny/deploy_bunny.py \\
         --name divine-router-api-middleware \\
         --mode middleware \\
@@ -24,6 +24,7 @@ Examples:
 import argparse
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -38,6 +39,7 @@ SCRIPT_TYPE_MAP = {
     "standalone": 1,
     "middleware": 2,
 }
+PRE_CACHE_EXECUTION_PHASE = 2
 
 
 def load_api_key() -> str:
@@ -206,7 +208,7 @@ def configure_api_pull_zone(
     client: BunnyClient,
     pull_zone_id: int,
     *,
-    middleware_script_id: Optional[int] = None,
+    middleware_script_id: int,
 ) -> Dict[str, Any]:
     """Configure a Bunny Standard Pull Zone to mirror divine-router's API cache contract."""
     update: Dict[str, Any] = {
@@ -226,15 +228,19 @@ def configure_api_pull_zone(
         "OriginRetries": 1,
         "OriginConnectTimeout": 10,
         "OriginResponseTimeout": 30,
+        "MiddlewareScriptId": middleware_script_id,
+        "EdgeScriptExecutionPhase": PRE_CACHE_EXECUTION_PHASE,
     }
-    if middleware_script_id is not None:
-        update["MiddlewareScriptId"] = middleware_script_id
-
-    updated = client.request("POST", f"/pullzone/{pull_zone_id}", update)
+    client.request("POST", f"/pullzone/{pull_zone_id}", update)
 
     # Ensure cache-bypass Edge Rules exist so authenticated, mutating, and
     # delegated routes never serve cached or stale responses.
     pz = client.request("GET", f"/pullzone/{pull_zone_id}")
+    if (
+        pz.get("MiddlewareScriptId") != middleware_script_id
+        or pz.get("EdgeScriptExecutionPhase") != PRE_CACHE_EXECUTION_PHASE
+    ):
+        raise RuntimeError("Pull Zone did not confirm the payment middleware is enabled before cache lookup")
     existing_rules = {r.get("Description"): r for r in (pz.get("EdgeRules") or [])}
 
     desired_rules: List[Dict[str, Any]] = [
@@ -582,12 +588,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     ap.add_argument("--note", default="deploy from divine-router", help="Release note")
     args = ap.parse_args(argv)
+    if args.mode == "standalone" and (args.hostname or args.load_free_cert):
+        ap.error("custom Pull Zone hostnames require --mode middleware")
 
     bundle_path = Path(args.bundle)
     if not bundle_path.exists():
         print(f"error: bundle not found: {bundle_path}", file=sys.stderr)
         return 2
     code = bundle_path.read_text(encoding="utf-8")
+    if args.mode == "middleware" and not re.search(r"\.onClientRequest\s*\(", code):
+        print("error: middleware bundle has no client hook; rebuild with deno task bundle:middleware", file=sys.stderr)
+        return 2
     env_vars = dict(args.env or [])
 
     client = BunnyClient(load_api_key())
@@ -598,7 +609,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         payload: Dict[str, Any] = {
             "Name": args.name,
             "ScriptType": script_type,
-            "CreateLinkedPullZone": args.mode == "standalone",
+            "CreateLinkedPullZone": False,
         }
         script = client.request("POST", "/compute/script", payload)
         print(f"Created Edge Script id={script['Id']} name={script['Name']} type={script.get('ScriptType')}")
@@ -615,18 +626,33 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Reusing Edge Script id={script['Id']} name={script['Name']} type={actual_type}")
 
     script_id = int(script["Id"])
+    details = client.request("GET", f"/compute/script/{script_id}")
+    linked = details.get("LinkedPullZones") or []
+    if args.mode == "standalone" and linked:
+        print("error: use middleware for hosted Pull Zones or an unlinked standalone script for dashboard preview", file=sys.stderr)
+        return 2
+    if len(linked) > 1:
+        # Publishing changes every linked zone, but this command manages just one.
+        print("error: use a separate middleware script for each Pull Zone", file=sys.stderr)
+        return 2
     upsert_env_vars(client, script_id, env_vars)
     client.request("POST", f"/compute/script/{script_id}/code", {"Code": code})
     client.request("POST", f"/compute/script/{script_id}/publish", {"Note": args.note})
     script = client.request("GET", f"/compute/script/{script_id}")
+    if args.mode == "standalone":
+        print(f"Published standalone Edge Script id={script_id} for dashboard preview")
+        return 0
     print(f"Published Edge Script id={script_id} defaultHostname={script.get('DefaultHostname')}")
 
     pull_zone_id: Optional[int] = None
     linked = script.get("LinkedPullZones") or []
+    if len(linked) > 1:
+        print("error: multiple Pull Zones are linked after publish; pre-cache configuration is unverified", file=sys.stderr)
+        return 2
     if linked:
         pull_zone_id = int(linked[0]["Id"])
 
-    if args.mode == "middleware" and pull_zone_id is None:
+    if pull_zone_id is None:
         pz = find_pull_zone_by_name(client, args.name)
         if pz is None:
             pz = client.request(
@@ -642,46 +668,45 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"Created Pull Zone id={pz['Id']} name={pz['Name']}")
         pull_zone_id = int(pz["Id"])
 
-    if pull_zone_id is not None:
-        pz = configure_api_pull_zone(
-            client,
-            pull_zone_id,
-            middleware_script_id=script_id if args.mode == "middleware" else None,
-        )
-        existing_hostnames = {h.get("Value") for h in (pz.get("Hostnames") or [])}
-        for hostname in args.hostname or []:
-            if hostname not in existing_hostnames:
-                client.request("POST", f"/pullzone/{pull_zone_id}/addHostname", {"Hostname": hostname})
-                print(f"Added custom hostname {hostname} to Pull Zone {pull_zone_id}")
-            if args.load_free_cert:
-                encoded_host = urllib.parse.quote(hostname, safe="")
-                client.request("GET", f"/pullzone/loadFreeCertificate?hostname={encoded_host}")
-                client.request(
-                    "POST",
-                    f"/pullzone/{pull_zone_id}/setForceSSL",
-                    {"Hostname": hostname, "ForceSSL": True},
-                )
-                print(f"Loaded free TLS cert and enabled ForceSSL for {hostname}")
-        if args.hostname:
-            pz = client.request("GET", f"/pullzone/{pull_zone_id}")
-        hostnames = [h.get("Value") for h in (pz.get("Hostnames") or [])]
-        print(
-            json.dumps(
-                {
-                    "script_id": script_id,
-                    "script_name": args.name,
-                    "mode": args.mode,
-                    "default_hostname": script.get("DefaultHostname"),
-                    "pull_zone_id": pull_zone_id,
-                    "pull_zone_hostnames": hostnames,
-                    "stale_while_updating": pz.get("UseStaleWhileUpdating"),
-                    "stale_while_offline": pz.get("UseStaleWhileOffline"),
-                    "request_coalescing": pz.get("EnableRequestCoalescing"),
-                    "edge_rules_count": len(pz.get("EdgeRules") or []),
-                },
-                indent=2,
+    try:
+        pz = configure_api_pull_zone(client, pull_zone_id, middleware_script_id=script_id)
+    except RuntimeError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    existing_hostnames = {h.get("Value") for h in (pz.get("Hostnames") or [])}
+    for hostname in args.hostname or []:
+        if hostname not in existing_hostnames:
+            client.request("POST", f"/pullzone/{pull_zone_id}/addHostname", {"Hostname": hostname})
+            print(f"Added custom hostname {hostname} to Pull Zone {pull_zone_id}")
+        if args.load_free_cert:
+            encoded_host = urllib.parse.quote(hostname, safe="")
+            client.request("GET", f"/pullzone/loadFreeCertificate?hostname={encoded_host}")
+            client.request(
+                "POST",
+                f"/pullzone/{pull_zone_id}/setForceSSL",
+                {"Hostname": hostname, "ForceSSL": True},
             )
+            print(f"Loaded free TLS cert and enabled ForceSSL for {hostname}")
+    if args.hostname:
+        pz = client.request("GET", f"/pullzone/{pull_zone_id}")
+    hostnames = [h.get("Value") for h in (pz.get("Hostnames") or [])]
+    print(
+        json.dumps(
+            {
+                "script_id": script_id,
+                "script_name": args.name,
+                "mode": args.mode,
+                "default_hostname": script.get("DefaultHostname"),
+                "pull_zone_id": pull_zone_id,
+                "pull_zone_hostnames": hostnames,
+                "stale_while_updating": pz.get("UseStaleWhileUpdating"),
+                "stale_while_offline": pz.get("UseStaleWhileOffline"),
+                "request_coalescing": pz.get("EnableRequestCoalescing"),
+                "edge_rules_count": len(pz.get("EdgeRules") or []),
+            },
+            indent=2,
         )
+    )
 
     return 0
 

@@ -33,6 +33,7 @@ import {
   isRssFeedPath,
   isLnurlpRoute,
   isShortLinkRoute,
+  isUserNutzapInfoPath,
   MAIN_BACKEND,
   MAIN_BACKEND_HOST,
   MOBILE_API_BACKEND,
@@ -2150,4 +2151,281 @@ Deno.test("responses varying on X-Divine-Client-Class, User-Agent, or * are mark
   );
   assertEquals(staticOut.headers.get("cache-control"), "public, max-age=31536000, immutable");
   assertEquals(staticOut.headers.get("cdn-cache-control")?.includes("no-store"), false);
+});
+
+Deno.test("kind-10019 nutzap info passes uncached without stale-if-error while video zaps remain cacheable", async () => {
+  const pubkey = "a".repeat(64);
+  const uncacheablePaths = [
+    `/api/users/${pubkey}/events/10019`,
+    `/api/users/${pubkey}/events/010019`,
+    `/api/users/${pubkey}/events/+10019`,
+    `/api/users/${pubkey}/events/%2B10019`,
+    `/api/users/${pubkey}/events/%31%30%30%31%39`,
+    `/api/users/${pubkey}/events/1001%39`,
+    `/api/users/${pubkey}/events/100%319`,
+  ];
+  for (const path of uncacheablePaths) {
+    assertEquals(isUserNutzapInfoPath(path), true, path);
+    for (const host of ["api.divine.video", "api2.divine.video", "relay2.divine.video"]) {
+      const policy = apiCachePolicy(host, "GET", path, false, false);
+      assertEquals(policy, { cacheable: false, fallbackTtlSecs: null }, `${host} ${path}`);
+      assertEquals(
+        honorsOriginStaleIfError(host, "GET", path, false, false, policy),
+        false,
+        `${host} ${path}`,
+      );
+      const mode = passthroughCacheMode(
+        host,
+        "GET",
+        path,
+        false,
+        false,
+        isCandidateHost(host) ? CANDIDATE_API_BACKEND : FUNNELCAKE_API_BACKEND,
+      );
+      assertEquals(mode, { kind: "Pass" }, `${host} ${path}`);
+      assertEquals(staleIfErrorOverrideSecs(mode), null, `${host} ${path}`);
+    }
+  }
+
+  // Match the segment boundaries of Funnelcake's Axum route.
+  for (const path of [
+    `//api/users/${pubkey}/events/10019`,
+    `/api//users/${pubkey}/events/10019`,
+    `/api/users//${pubkey}/events/10019`,
+    `/api/users/${pubkey}/events//10019`,
+    `/api/users/${pubkey}/events/10019/`,
+    `/api/users/${pubkey}/events/10019%2f`,
+    `/api/users/${pubkey}/%65vents/10019`,
+    `/api/users/${pubkey}/events%2F10019`,
+    `/api/users/${pubkey}/events/11019`,
+    `/api/users/${pubkey}/events/malformed19`,
+  ]) {
+    assertEquals(isUserNutzapInfoPath(path), false, path);
+  }
+
+  // Standalone & middleware both strip cache headers and preserve private on 403/auth.
+  const nutzapPath = `/api/users/${pubkey}/events/10019`;
+  const standalone = createRouterHandler({
+    fetcher: () =>
+      Promise.resolve(
+        new Response('{"kind":10019}', {
+          status: 200,
+          headers: {
+            "cache-control": "public, max-age=60",
+            "surrogate-control": "max-age=60",
+            "surrogate-key": `user-${pubkey}`,
+            "cdn-tag": `user-${pubkey}`,
+            expires: "Wed, 21 Oct 2026 07:28:00 GMT",
+          },
+        }),
+      ),
+  });
+  const standaloneResp = await standalone(
+    new Request(`https://api.divine.video${nutzapPath}`, {
+      headers: { host: "api.divine.video" },
+    }),
+  );
+  assertEquals(standaloneResp.headers.get("cache-control"), "no-store");
+  assertEquals(standaloneResp.headers.get("cdn-cache-control"), "no-store");
+  assertEquals(standaloneResp.headers.get("surrogate-control"), null);
+  assertEquals(standaloneResp.headers.get("surrogate-key"), null);
+  assertEquals(standaloneResp.headers.get("cdn-tag"), null);
+  assertEquals(standaloneResp.headers.get("expires"), null);
+
+  const mw = createPullZoneMiddleware({ hopToken: "test-hop" });
+  const mwReq = await mw.onOriginRequest({
+    request: new Request(`https://api.divine.video${nutzapPath}`, {
+      headers: { host: "api.divine.video" },
+    }),
+  });
+  assert(mwReq instanceof Request);
+  const mwPrivateResp = await mw.onOriginResponse({
+    request: mwReq,
+    response: new Response('{"error":"forbidden"}', {
+      status: 403,
+      headers: {
+        "cache-control": "private, no-store",
+        "surrogate-control": "max-age=60",
+        "cdn-tag": `user-${pubkey}`,
+      },
+    }),
+  });
+  assertEquals(mwPrivateResp.headers.get("cache-control"), "private, no-store");
+  assertEquals(mwPrivateResp.headers.get("cdn-cache-control"), "no-store");
+  assertEquals(mwPrivateResp.headers.get("surrogate-control"), null);
+  assertEquals(mwPrivateResp.headers.get("cdn-tag"), null);
+
+  // Candidate API host also enforces no-store on kind-10019 responses.
+  const candidateResp = await standalone(
+    new Request(`https://api2.divine.video${nutzapPath}`, {
+      headers: { host: "api2.divine.video" },
+    }),
+  );
+  assertEquals(candidateResp.headers.get("cache-control"), "no-store");
+  assertEquals(candidateResp.headers.get("cdn-cache-control"), "no-store");
+
+  // Video zaps and non-10019 replaceable events keep the standard cacheable API policy.
+  for (const path of [`/api/users/${pubkey}/events/10002`, `/api/videos/${pubkey}/zaps`]) {
+    assertEquals(isUserNutzapInfoPath(path), false, path);
+    const policy = apiCachePolicy("api.divine.video", "GET", path, false, false);
+    assertEquals(policy, { cacheable: true, fallbackTtlSecs: 30 }, path);
+    assertEquals(
+      honorsOriginStaleIfError("api.divine.video", "GET", path, false, false, policy),
+      true,
+      path,
+    );
+    const mode = passthroughCacheMode(
+      "api.divine.video",
+      "GET",
+      path,
+      false,
+      false,
+      FUNNELCAKE_API_BACKEND,
+    );
+    assertEquals(
+      mode,
+      { kind: "Cacheable", fallbackTtlSecs: 30, honorsOriginStaleIfError: true },
+      path,
+    );
+    assertEquals(staleIfErrorOverrideSecs(mode), EDGE_STALE_IF_ERROR_SECS, path);
+  }
+
+  // /api/videos/{id}/zaps honors origin Surrogate-Control TTL (45s) over the 30s fallback
+  // while keeping browser max-age=10 intact on Bunny.
+  const zapsResp = applyResponseCachePolicy(
+    new Response('{"zaps":[]}', {
+      status: 200,
+      headers: {
+        "cache-control": "public, max-age=10, stale-while-revalidate=20",
+        "surrogate-control": "max-age=45",
+      },
+    }),
+    { kind: "Cacheable", fallbackTtlSecs: 30, honorsOriginStaleIfError: true },
+  );
+  assertEquals(
+    zapsResp.headers.get("cache-control"),
+    "public, max-age=10, stale-while-revalidate=20, s-maxage=45",
+  );
+  assertEquals(
+    zapsResp.headers.get("cdn-cache-control"),
+    `max-age=45, stale-if-error=${EDGE_STALE_IF_ERROR_SECS}`,
+  );
+  assertEquals(zapsResp.headers.get("surrogate-control"), null);
+
+  // Without origin Cache-Control or Surrogate-Control, /api/videos/{id}/zaps falls back to 30s.
+  const zapsFallbackResp = applyResponseCachePolicy(
+    new Response('{"zaps":[]}', { status: 200 }),
+    { kind: "Cacheable", fallbackTtlSecs: 30, honorsOriginStaleIfError: true },
+  );
+  assertEquals(
+    zapsFallbackResp.headers.get("cdn-cache-control"),
+    `public, max-age=30, stale-if-error=${EDGE_STALE_IF_ERROR_SECS}`,
+  );
+
+  // /api/lightning/callback/* is intentionally NOT forwarded on divine.video apex
+  // so payers hit names.divine.video directly with their real CF-Connecting-IP.
+  assertEquals(routeDecisionFor("divine.video", "GET", "/api/lightning/callback/alice"), {
+    kind: "Passthrough",
+    backend: MAIN_BACKEND,
+  });
+});
+
+Deno.test("Bunny client hook bypasses fresh and stale cache entries only for nutzap payment reads", async () => {
+  const pubkey = "a".repeat(64);
+  const events = `/api/users/${pubkey}/events`;
+  const host = "https://api.divine.video";
+  const videoEnding19 = `${"b".repeat(62)}19`;
+  const upstreamPaths: string[] = [];
+  const originFailure = () => new Response("upstream unavailable", {
+    status: 503,
+    headers: { "cache-control": "public, max-age=60", "cdn-tag": "fixture", expires: "fixture" },
+  });
+  const middleware = createPullZoneMiddleware({
+    fetcher: (input) => {
+      const url = new URL(String(input));
+      assertEquals(url.origin, "https://relay.divine.video");
+      upstreamPaths.push(url.pathname + url.search);
+      return Promise.resolve(originFailure());
+    },
+  });
+
+  // The cache key is the incoming URL, while the hook receives a parsed Request.
+  for (const fresh of [true, false]) {
+    const simulatePullZone = async (rawUrl: string, cacheKey = rawUrl): Promise<Response> => {
+      const populatedCache = new Map([[cacheKey, new Response("cached")]]);
+      const request = new Request(rawUrl);
+      const beforeCache = await middleware.onClientRequest({ request });
+      if (beforeCache instanceof Response) return beforeCache;
+      assert(beforeCache === request);
+      const entry = populatedCache.get(rawUrl) ?? populatedCache.get(request.url);
+      if (fresh && entry) return entry;
+      const origin = originFailure();
+      return origin.status >= 500 && entry ? entry : origin;
+    };
+
+    for (const [path, expectedUpstream] of [
+      [`${events}/10019`, `${events}/10019`],
+      [`${events}/010019`, `${events}/010019`],
+      [`${events}/+10019`, `${events}/+10019`],
+      [`${events}/%2b0%3010%301%39`, `${events}/%2b0%3010%301%39`],
+      [`${events}/%31%30%30%31%39`, `${events}/%31%30%30%31%39`],
+      [`${events}/./10019`, `${events}/10019`],
+      [`${events}/%2e/10019`, `${events}/10019`],
+      [`${events}/%2E/10019?fresh=1`, `${events}/10019?fresh=1`],
+      [
+        `/api/unused/.%2e/users/${pubkey}/events/%31%30%30%31%39?fresh=1`,
+        `${events}/%31%30%30%31%39?fresh=1`,
+      ],
+    ]) {
+      const rawUrl = host + path;
+      for (const cacheKey of new Set([rawUrl, new Request(rawUrl).url])) {
+        const response = await simulatePullZone(rawUrl, cacheKey);
+        assertEquals(response.status, 503, `fresh=${fresh} raw=${rawUrl} key=${cacheKey}`);
+        assertEquals(response.headers.get("cache-control"), "no-store");
+        assertEquals(response.headers.get("cdn-cache-control"), "no-store");
+        assertEquals(response.headers.get("cdn-tag"), null);
+        assertEquals(response.headers.get("expires"), null);
+        assertEquals(upstreamPaths.pop(), expectedUpstream);
+        assertEquals(upstreamPaths, []);
+      }
+    }
+
+    for (const path of [
+      `${events}/10002`,
+      `${events}/%31%30%30%30%32`,
+      `${events}/11019`,
+      `${events}/%311019`,
+      `${events}/%311019?fresh=1`,
+      `${events}/malformed19`,
+      `${events}/.?fresh=1`,
+      `${events}/..?fresh=1`,
+      `${events}//10019`,
+      "/api/videos/%2eordinary",
+      `/api/videos/${videoEnding19}`,
+      `/api/videos%2F${videoEnding19}`,
+      `/api/lists/${pubkey}/users%2F19`,
+      `/api/videos/${pubkey}/zaps`,
+      `/api/videos/${pubkey}/zaps?next=${events}/10019`,
+      `/api/videos/${pubkey}/zaps?next=/./`,
+    ]) {
+      const response = await simulatePullZone(host + path);
+      assertEquals(await response.text(), "cached", `fresh=${fresh} ${path}`);
+      assertEquals(upstreamPaths, []);
+    }
+  }
+
+  const unavailable = createPullZoneMiddleware({
+    fetcher: () => Promise.reject(new Error("origin connection failed")),
+  });
+  const response = await unavailable.onClientRequest({
+    request: new Request(`https://relay.divine.video${events}/10019`, {
+      method: "HEAD",
+      headers: { host: "api.divine.video", authorization: "Nostr fixture" },
+    }),
+  });
+  assert(response instanceof Response);
+  assertEquals(response.status, 503);
+  assertEquals(response.body, null);
+  assertEquals(response.headers.get("cache-control"), "private, no-store");
+  assertEquals(response.headers.get("cdn-cache-control"), "no-store");
 });

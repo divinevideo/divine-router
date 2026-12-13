@@ -738,18 +738,32 @@ impl PassthroughHeaderTarget for Response {
     }
 }
 
-fn apply_name_server_response_cache_headers(
+fn response_has_private_cache_control(resp: &impl PassthroughHeaderTarget) -> bool {
+    resp.header_values(header::CACHE_CONTROL)
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|directive| {
+            let name = directive.split('=').next().unwrap_or("").trim();
+            name.eq_ignore_ascii_case("private")
+        })
+}
+
+fn apply_uncacheable_response_cache_headers(
     resp: &mut impl PassthroughHeaderTarget,
     has_authorization: bool,
 ) {
     // Match Bunny's pass response policy so edge, CDN, and downstream caches
-    // cannot hold stale LNURL-pay discovery documents after a wallet removal
-    // or handle change.
+    // cannot hold stale payment-routing metadata (LNURL-pay discovery or
+    // NIP-61 kind-10019 nutzap info) after a wallet removal or handle change.
+    let private = has_authorization || response_has_private_cache_control(resp);
     resp.remove_header_by_name("surrogate-control");
+    resp.remove_header_by_name("surrogate-key");
+    resp.remove_header_by_name("cdn-tag");
+    resp.remove_header_by_name("expires");
     resp.overwrite_header("cdn-cache-control", "no-store");
     resp.overwrite_header(
         "cache-control",
-        if has_authorization {
+        if private {
             "private, no-store"
         } else {
             "no-store"
@@ -905,6 +919,24 @@ fn should_bypass_cache(host: &str, path: &str) -> bool {
     is_public_divine_host(host) && (path.starts_with("/.well-known/") || is_activitypub_path(path))
 }
 
+fn is_user_nutzap_info_path(path: &str) -> bool {
+    let Some(user_path) = path.strip_prefix("/api/users/") else {
+        return false;
+    };
+    let mut segments = user_path.split('/');
+    matches!(
+        (segments.next(), segments.next(), segments.next(), segments.next()),
+        (Some(pubkey), Some("events"), Some(kind), None)
+            if !pubkey.is_empty() && percent_decode_path(kind).parse::<u16>() == Ok(10019)
+    )
+}
+
+fn is_uncacheable_payment_api_route(host: &str, path: &str) -> bool {
+    (is_candidate_host(host)
+        || matches!(classify_host(host), HostType::System(ref subdomain) if subdomain == "api"))
+        && is_user_nutzap_info_path(path)
+}
+
 fn api_cache_policy(
     host: &str,
     method: &str,
@@ -914,7 +946,9 @@ fn api_cache_policy(
 ) -> ApiCachePolicy {
     let is_api_host =
         matches!(classify_host(host), HostType::System(ref subdomain) if subdomain == "api");
-    let is_cacheable_api_path = path.starts_with("/api/") && !path.starts_with("/api/docs");
+    let is_cacheable_api_path = path.starts_with("/api/")
+        && !path.starts_with("/api/docs")
+        && !is_user_nutzap_info_path(path);
 
     if !is_api_host
         || !is_cacheable_api_path
@@ -1591,8 +1625,10 @@ fn passthrough(req: Request, backend: &str, original_host: &str) -> Result<Respo
         response.remove_header("surrogate-control");
         response.remove_header("surrogate-key");
         response.set_header(header::CACHE_CONTROL, "private, no-store");
-    } else if backend == NAME_SERVER_BACKEND {
-        apply_name_server_response_cache_headers(&mut response, has_authorization);
+    } else if backend == NAME_SERVER_BACKEND
+        || is_uncacheable_payment_api_route(original_host, &path)
+    {
+        apply_uncacheable_response_cache_headers(&mut response, has_authorization);
     }
     Ok(response)
 }
@@ -2084,7 +2120,7 @@ mod tests {
             .header("access-control-allow-origin", "*")
             .body(())
             .unwrap();
-        apply_name_server_response_cache_headers(&mut resp, false);
+        apply_uncacheable_response_cache_headers(&mut resp, false);
         assert_eq!(resp.headers().get("cache-control").unwrap(), "no-store");
         assert_eq!(resp.headers().get("cdn-cache-control").unwrap(), "no-store");
         assert!(resp.headers().get("surrogate-control").is_none());
@@ -2093,12 +2129,159 @@ mod tests {
             "*"
         );
 
-        apply_name_server_response_cache_headers(&mut resp, true);
+        apply_uncacheable_response_cache_headers(&mut resp, true);
         assert_eq!(
             resp.headers().get("cache-control").unwrap(),
             "private, no-store"
         );
         assert_eq!(resp.headers().get("cdn-cache-control").unwrap(), "no-store");
+    }
+
+    #[test]
+    fn nutzap_info_api_route_passes_uncached_with_no_store_and_zaps_route_stays_cacheable() {
+        let pubkey = "a".repeat(64);
+        let uncacheable_paths = [
+            format!("/api/users/{pubkey}/events/10019"),
+            format!("/api/users/{pubkey}/events/010019"),
+            format!("/api/users/{pubkey}/events/+10019"),
+            format!("/api/users/{pubkey}/events/%2B10019"),
+            format!("/api/users/{pubkey}/events/%31%30%30%31%39"),
+            format!("/api/users/{pubkey}/events/1001%39"),
+            format!("/api/users/{pubkey}/events/100%319"),
+        ];
+        for path in &uncacheable_paths {
+            assert!(is_user_nutzap_info_path(path), "{path}");
+            for host in [
+                "api.divine.video",
+                "api2.divine.video",
+                "relay2.divine.video",
+            ] {
+                assert!(
+                    is_uncacheable_payment_api_route(host, path),
+                    "{host} {path}"
+                );
+                let policy = api_cache_policy(host, "GET", path, false, false);
+                assert_eq!(
+                    policy,
+                    ApiCachePolicy {
+                        cacheable: false,
+                        fallback_ttl_secs: None,
+                    },
+                    "{host} {path}"
+                );
+                assert!(!honors_origin_stale_if_error(
+                    host, "GET", path, false, false, policy,
+                ));
+                let backend = if is_candidate_host(host) {
+                    CANDIDATE_API_BACKEND
+                } else {
+                    FUNNELCAKE_API_BACKEND
+                };
+                let mode = passthrough_cache_mode(host, "GET", path, false, false, backend);
+                assert_eq!(mode, PassthroughCacheMode::Pass, "{host} {path}");
+                assert_eq!(stale_if_error_override_secs(mode), None, "{host} {path}");
+            }
+        }
+
+        // Match the segment boundaries of Funnelcake's Axum route.
+        for path in [
+            format!("//api/users/{pubkey}/events/10019"),
+            format!("/api//users/{pubkey}/events/10019"),
+            format!("/api/users//{pubkey}/events/10019"),
+            format!("/api/users/{pubkey}/events//10019"),
+            format!("/api/users/{pubkey}/events/10019/"),
+            format!("/api/users/{pubkey}/events/10019%2f"),
+            format!("/api/users/{pubkey}/%65vents/10019"),
+            format!("/api/users/{pubkey}/events%2F10019"),
+            format!("/api/users/{pubkey}/events/11019"),
+            format!("/api/users/{pubkey}/events/malformed19"),
+        ] {
+            assert!(!is_user_nutzap_info_path(&path), "{path}");
+        }
+
+        // Other kinds and video zaps keep the standard cache policy.
+        for path in [
+            format!("/api/users/{pubkey}/events/10002"),
+            format!("/api/users/{pubkey}/events/%31%30%30%30%32"),
+            format!("/api/users/{pubkey}/events/%311019"),
+            format!("/api/videos/{pubkey}/zaps"),
+        ] {
+            assert!(!is_user_nutzap_info_path(&path), "{path}");
+            let policy = api_cache_policy("api.divine.video", "GET", &path, false, false);
+            assert_eq!(
+                policy,
+                ApiCachePolicy {
+                    cacheable: true,
+                    fallback_ttl_secs: Some(30),
+                },
+                "{path}"
+            );
+            assert!(honors_origin_stale_if_error(
+                "api.divine.video",
+                "GET",
+                &path,
+                false,
+                false,
+                policy,
+            ));
+            let mode = passthrough_cache_mode(
+                "api.divine.video",
+                "GET",
+                &path,
+                false,
+                false,
+                FUNNELCAKE_API_BACKEND,
+            );
+            assert_eq!(
+                mode,
+                PassthroughCacheMode::Cacheable {
+                    fallback_ttl_secs: Some(30),
+                    honors_origin_stale_if_error: true,
+                },
+                "{path}"
+            );
+            assert_eq!(
+                stale_if_error_override_secs(mode),
+                Some(EDGE_STALE_IF_ERROR_SECS),
+                "{path}"
+            );
+        }
+
+        // Defense-in-depth response header enforcement on kind-10019 responses:
+        // strips edge cache tags/surrogate headers and preserves private on 403/auth.
+        let mut resp_ok = http::Response::builder()
+            .header("cache-control", "public, max-age=60")
+            .header("surrogate-control", "max-age=60")
+            .header("surrogate-key", "user-aaa")
+            .header("cdn-tag", "user-aaa")
+            .header("expires", "Wed, 21 Oct 2026 07:28:00 GMT")
+            .body(())
+            .unwrap();
+        apply_uncacheable_response_cache_headers(&mut resp_ok, false);
+        assert_eq!(resp_ok.headers().get("cache-control").unwrap(), "no-store");
+        assert_eq!(
+            resp_ok.headers().get("cdn-cache-control").unwrap(),
+            "no-store"
+        );
+        assert!(resp_ok.headers().get("surrogate-control").is_none());
+        assert!(resp_ok.headers().get("surrogate-key").is_none());
+        assert!(resp_ok.headers().get("cdn-tag").is_none());
+        assert!(resp_ok.headers().get("expires").is_none());
+
+        let mut resp_private = http::Response::builder()
+            .header("cache-control", "private, no-store")
+            .header("surrogate-control", "max-age=60")
+            .body(())
+            .unwrap();
+        apply_uncacheable_response_cache_headers(&mut resp_private, false);
+        assert_eq!(
+            resp_private.headers().get("cache-control").unwrap(),
+            "private, no-store"
+        );
+        assert_eq!(
+            resp_private.headers().get("cdn-cache-control").unwrap(),
+            "no-store"
+        );
     }
 
     impl PassthroughHeaderTarget for http::Request<()> {

@@ -423,6 +423,21 @@ export function isRssFeedPath(path: string): boolean {
   return path.startsWith("/feed/");
 }
 
+export function isUserNutzapInfoPath(path: string): boolean {
+  const rawKind = /^\/api\/users\/[^/]+\/events\/([^/]+)$/.exec(path)?.[1];
+  if (!rawKind) {
+    return false;
+  }
+  return /^\+?0*10019$/.test(decodeApiPath(rawKind));
+}
+
+export function isUncacheablePaymentApiRoute(host: string, path: string): boolean {
+  if (!isUserNutzapInfoPath(path)) return false;
+  const classified = classifyHost(host);
+  const isApiHost = classified.kind === "System" && classified.subdomain === "api";
+  return isApiHost || isCandidateHost(host);
+}
+
 export function apiCachePolicy(
   host: string,
   method: string,
@@ -432,7 +447,10 @@ export function apiCachePolicy(
 ): ApiCachePolicy {
   const classified = classifyHost(host);
   const isApiHost = classified.kind === "System" && classified.subdomain === "api";
-  const isCacheableApiPath = path.startsWith("/api/") && !path.startsWith("/api/docs");
+  const isCacheableApiPath =
+    path.startsWith("/api/") &&
+    !path.startsWith("/api/docs") &&
+    !isUserNutzapInfoPath(path);
 
   if (
     !isApiHost ||

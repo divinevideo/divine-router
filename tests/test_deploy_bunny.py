@@ -17,18 +17,25 @@ _SPEC.loader.exec_module(deploy_bunny)
 
 
 class FakeClient:
-    def __init__(self, scripts=None, pull_zone=None, variables=None):
+    def __init__(self, scripts=None, pull_zone=None, variables=None, ignored_pull_zone_fields=(),
+                 linked_pull_zones=None):
         self.scripts = scripts or []
         self.pull_zone = pull_zone or {"Id": 7, "Hostnames": [], "EdgeRules": []}
         self.variables = variables or []
         self.calls = []
+        self.ignored_pull_zone_fields = ignored_pull_zone_fields
+        self.linked_pull_zones = [{"Id": 7}] if linked_pull_zones is None else linked_pull_zones
 
     def request(self, method, path, body=None):
         self.calls.append((method, path, body))
         if method == "GET" and path == "/compute/script":
             return {"Items": self.scripts}
         if method == "GET" and path.startswith("/compute/script/"):
-            return {"Id": 1, "Name": "x", "EdgeScriptVariables": self.variables, "LinkedPullZones": [{"Id": 7}]}
+            return {"Id": 1, "Name": "x", "EdgeScriptVariables": self.variables, "LinkedPullZones": self.linked_pull_zones}
+        if method == "POST" and path == "/pullzone/7":
+            self.pull_zone.update(
+                {key: value for key, value in body.items() if key not in self.ignored_pull_zone_fields}
+            )
         if method == "GET" and path.startswith("/pullzone/"):
             return self.pull_zone
         return {}
@@ -49,9 +56,14 @@ class DeployBunnyTests(unittest.TestCase):
             }),
         ])
 
-    def _run(self, client, mode):
+    def _run(self, client, mode, code=None):
+        if code is None:
+            code = (
+                "BunnySDK.net.http.servePullZone().onClientRequest(ctx => ctx.request)"
+                if mode == "middleware" else "export default {}"
+            )
         with tempfile.NamedTemporaryFile("w", suffix=".js") as bundle:
-            bundle.write("export default {}")
+            bundle.write(code)
             bundle.flush()
             with mock.patch.object(deploy_bunny, "load_api_key", return_value="k"), mock.patch.object(
                 deploy_bunny, "BunnyClient", return_value=client
@@ -63,16 +75,47 @@ class DeployBunnyTests(unittest.TestCase):
         self.assertEqual(self._run(client, "middleware"), 2)
         self.assertFalse(any(path.endswith("/code") for _, path, _ in client.calls))
 
-    def test_reuses_script_of_matching_type_and_reconciles_rules(self):
-        client = FakeClient(scripts=[{"Id": 1, "Name": "x", "ScriptType": 1}])
+    def test_refuses_stale_middleware_bundle_before_api_calls(self):
+        client = FakeClient(scripts=[{"Id": 1, "Name": "x", "ScriptType": 2}])
+        stale_bundle = "BunnySDK.net.http.servePullZone().onOriginRequest(ctx => ctx.request)"
+        self.assertEqual(self._run(client, "middleware", code=stale_bundle), 2)
+        self.assertEqual(client.calls, [])
+
+    def test_standalone_deploys_without_a_pull_zone(self):
+        client = FakeClient(scripts=[{"Id": 1, "Name": "x", "ScriptType": 1}], linked_pull_zones=[])
         self.assertEqual(self._run(client, "standalone"), 0)
+        self.assertTrue(any(path.endswith("/publish") for _, path, _ in client.calls))
+        self.assertFalse(any(path.startswith("/pullzone") for _, path, _ in client.calls))
+
+    def test_refuses_to_publish_standalone_on_a_cached_pull_zone(self):
+        client = FakeClient(scripts=[{"Id": 1, "Name": "x", "ScriptType": 1}])
+        self.assertEqual(self._run(client, "standalone"), 2)
+        self.assertTrue(all(method == "GET" for method, _, _ in client.calls))
+
+    def test_refuses_to_publish_middleware_linked_to_multiple_pull_zones(self):
+        client = FakeClient(
+            scripts=[{"Id": 1, "Name": "x", "ScriptType": 2}],
+            linked_pull_zones=[{"Id": 7}, {"Id": 8}],
+        )
+        self.assertEqual(self._run(client, "middleware"), 2)
+        self.assertTrue(all(method == "GET" for method, _, _ in client.calls))
+
+    def test_reuses_script_of_matching_type_and_reconciles_rules(self):
+        client = FakeClient(scripts=[{"Id": 1, "Name": "x", "ScriptType": 2}])
+        self.assertEqual(self._run(client, "middleware"), 0)
         settings = next(body for method, path, body in client.calls if method == "POST" and path == "/pullzone/7")
+        self.assertEqual(settings["EdgeScriptExecutionPhase"], 2)
+        self.assertEqual(settings["MiddlewareScriptId"], 1)
         self.assertIs(settings["EnableWebSockets"], True)
         self.assertNotIn("EnableWebSocket", settings)
         rules = [body for method, path, body in client.calls if path.endswith("/edgerules/addOrUpdate")]
         descriptions = [r["Description"] for r in rules]
         self.assertEqual(len(descriptions), len(set(descriptions)))
-        self.assertLessEqual(len(rules), 20, "Bunny Pull Zones enforce a 20 Edge Rule limit by default")
+        self.assertLessEqual(
+            len(rules),
+            20,
+            "Repository test cap keeps managed rules <= 20 (Bunny's documented default limit is 50)",
+        )
         for rule in rules:
             self.assertLessEqual(
                 len(rule["Triggers"]),
@@ -98,6 +141,7 @@ class DeployBunnyTests(unittest.TestCase):
             "*://*/api/users/*/recommendations/?*seed*",
         ):
             self.assertIn(route, patterns)
+        self.assertNotIn("divine-router: bypass cache for user nutzap info (kind 10019)", descriptions)
         header_actions = []
         for r in rules:
             actions = [(r["ActionType"], r.get("ActionParameter1"))] + [
@@ -125,8 +169,8 @@ class DeployBunnyTests(unittest.TestCase):
         self.assertCountEqual(patterns, [deploy_bunny.user_agent_pattern(t) for t in tokens])
 
     def test_user_agent_rules_cover_router_policy(self):
-        client = FakeClient(scripts=[{"Id": 1, "Name": "x", "ScriptType": 1}])
-        self.assertEqual(self._run(client, "standalone"), 0)
+        client = FakeClient(scripts=[{"Id": 1, "Name": "x", "ScriptType": 2}])
+        self.assertEqual(self._run(client, "middleware"), 0)
         rules = [body for _, path, body in client.calls if path.endswith("/edgerules/addOrUpdate")]
         ua_rules = [
             (rule, trigger["PatternMatches"]) for rule in rules
@@ -145,6 +189,31 @@ class DeployBunnyTests(unittest.TestCase):
             deploy_bunny.user_agent_pattern("sample-bot/2."),
             "pattern:[sS][aA][mM][pP][lL][eE]%-[bB][oO][tT]/2%.",
         )
+
+    def test_retires_legacy_nutzap_rule_only_after_pre_cache_readback(self):
+        legacy_rule = {
+            "Description": "divine-router: bypass cache for user nutzap info (kind 10019)",
+            "Guid": "legacy-nutzap-rule",
+        }
+        for ignored in ((), ("EdgeScriptExecutionPhase",), ("MiddlewareScriptId",)):
+            with self.subTest(ignored_pull_zone_fields=ignored):
+                client = FakeClient(
+                    scripts=[{"Id": 1, "Name": "x", "ScriptType": 2}],
+                    pull_zone={"Id": 7, "Hostnames": [], "EdgeRules": [legacy_rule]},
+                    ignored_pull_zone_fields=ignored,
+                )
+                self.assertEqual(self._run(client, "middleware"), 2 if ignored else 0)
+                removed = ("DELETE", "/pullzone/7/edgerules/legacy-nutzap-rule", None)
+                if ignored:
+                    self.assertNotIn(removed, client.calls)
+                    self.assertFalse(any(path.endswith("/edgerules/addOrUpdate") for _, path, _ in client.calls))
+                else:
+                    updated_at = next(
+                        i for i, (method, path, _) in enumerate(client.calls)
+                        if method == "POST" and path == "/pullzone/7"
+                    )
+                    read_back_at = client.calls.index(("GET", "/pullzone/7", None), updated_at + 1)
+                    self.assertLess(read_back_at, client.calls.index(removed))
 
 
 if __name__ == "__main__":

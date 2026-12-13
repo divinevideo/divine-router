@@ -14,6 +14,7 @@ import {
   CLIENT_CLASS_HEADER,
   EDGE_STALE_IF_ERROR_SECS,
   isStrictTvApiRequest,
+  isUncacheablePaymentApiRoute,
   MAIN_BACKEND,
   MAIN_BACKEND_HOST,
   normalizedAcceptEncoding,
@@ -63,8 +64,8 @@ export interface RouterConfig {
   fetcher?: typeof fetch;
   /**
    * Whether `fetcher` transparently decodes gzip/br response bodies (Deno's
-   * fetch does, and keeps Content-Encoding). Defaults to true. Standalone mode
-   * only; Pull Zone origin fetches are made by Bunny, not by this script.
+   * fetch does, and keeps Content-Encoding). Defaults to true for standalone
+   * requests and direct fetches from the pre-cache hook.
    */
   fetchDecodesBodies?: boolean;
   /**
@@ -232,10 +233,19 @@ function hasUnsupportedSharedCacheVary(headers: Headers): boolean {
     .some((name) => name === "*" || name === CLIENT_CLASS_HEADER || name === "user-agent");
 }
 
+function hasPrivateCacheDirective(cacheControl: string): boolean {
+  return cacheControl
+    .split(",")
+    .some((part) => part.split("=")[0].trim().toLowerCase() === "private");
+}
+
 function uncacheableResponse(response: Response, headers: Headers, cacheControl: string): Response {
   headers.set("cdn-cache-control", "no-store");
   headers.set("cache-control", cacheControl);
   headers.delete("surrogate-control");
+  headers.delete("surrogate-key");
+  headers.delete("cdn-tag");
+  headers.delete("expires");
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
@@ -263,10 +273,12 @@ export function applyResponseCachePolicy(
   if (cacheMode.kind === "Pass") {
     // Unconditionally prevent fronting Bunny Pull Zones and downstream caches
     // from caching pass routes, even if the origin emitted Cache-Control: public.
+    const existingCc = headers.get("cache-control") ?? "";
+    const isPrivate = Boolean(options.hasAuthorization) || hasPrivateCacheDirective(existingCc);
     return uncacheableResponse(
       response,
       headers,
-      options.hasAuthorization ? "private, no-store" : "no-store",
+      isPrivate ? "private, no-store" : "no-store",
     );
   }
 
@@ -664,15 +676,6 @@ export function createRouterHandler(
 }
 
 /**
- * Pull Zone middleware hooks for running in Bunny Pull Zone Middleware mode
- * (cache HITs bypass Edge Scripting completely for $0 script compute).
- *
- * - `onOriginRequest`: handles synthetic responses (410/WebFinger/NIP-05/ATProto)
- *   and rewrites origin URL + trusted forwarding headers + Accept-Encoding.
- * - `onOriginResponse`: stamps fallback 30s TTL / pass no-store cache directives
- *   before Bunny stores the response in its edge cache.
- */
-/**
  * Marks origin requests this middleware built. `onOriginResponse` trusts the
  * router-set X-Original-Host only when the marker carries this isolate's
  * random token, so a client-supplied X-Original-Host is never trusted even if
@@ -683,6 +686,24 @@ export const ROUTER_HOP_HEADER = "x-divine-router-hop";
 export function createPullZoneMiddleware(config: RouterConfig = {}) {
   const store = config.usernameStore ?? new NullUsernameStore();
   const hopToken = config.hopToken || crypto.randomUUID();
+  const proxy = createRouterHandler(config);
+
+  const onClientRequest = async ({ request }: { request: Request }): Promise<Request | Response> => {
+    const path = new URL(request.url).pathname;
+    if (!isUncacheablePaymentApiRoute(resolvePublicHost(request, config), path)) return request;
+
+    // Returning a response here skips the cache lookup, stale fallback and
+    // origin coalescing. Use the same parsed URL and proxy as standalone mode.
+    try {
+      return await proxy(request);
+    } catch {
+      return applyResponseCachePolicy(
+        new Response(null, { status: 503 }),
+        { kind: "Pass" },
+        { hasAuthorization: request.headers.has("authorization") },
+      );
+    }
+  };
 
   const onOriginRequest = async (ctx: { request: Request }): Promise<Request | Response> => {
     const request = ctx.request;
@@ -870,5 +891,5 @@ export function createPullZoneMiddleware(config: RouterConfig = {}) {
     );
   };
 
-  return { onOriginRequest, onOriginResponse };
+  return { onClientRequest, onOriginRequest, onOriginResponse };
 }

@@ -28,9 +28,14 @@ published on its own as a Fastly Compute service, independent of
   apex to the ActivityPub gateway.
 - **LNURL-pay passthrough** — forwards `GET`/`HEAD /.well-known/lnurlp/<name>`
   on `divine.video` to `names.divine.video` (`divine-name-server`) for Lightning
-  address discovery.
-- **Edge caching** — bypasses cache for `/.well-known/*`, ActivityPub, and WebSocket
-  traffic, and applies a short cacheable TTL to public API GET requests.
+  address discovery. Invoice callbacks (`/api/lightning/callback/*`) stay on
+  `names.divine.video` directly so Cloudflare sees each payer's real
+  `CF-Connecting-IP` for per-IP rate limiting.
+- **Edge caching** — bypasses cache (and disables `stale-if-error`) for
+  `/.well-known/*`, ActivityPub, WebSocket traffic, and
+  `GET /api/users/{pubkey}/events/10019` (NIP-61 nutzap payment routing), and
+  applies a short cacheable TTL to public API GET requests (including
+  `/api/videos/{id}/zaps`).
 
 ## Routing
 
@@ -111,6 +116,7 @@ Caching is decided per request:
 - `/.well-known/*` and ActivityPub paths on public Divine hosts, plus WebSocket
   upgrades, are passed uncached.
 - Public API GET requests on `api.divine.video` (excluding `/api/docs`,
+  `/api/users/{pubkey}/events/10019` NIP-61 nutzap payment routing,
   authenticated, and WebSocket requests) are cacheable with a 30-second fallback TTL.
 - Other passthrough responses are cacheable; the Fastly 0.13 `stale-if-error`
   default is disabled so origin 5xx responses keep surfacing.
