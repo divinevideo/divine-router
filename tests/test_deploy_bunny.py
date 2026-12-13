@@ -97,10 +97,10 @@ class DeployBunnyTests(unittest.TestCase):
             "*://*/api/users/*/recommendations?*seed*",
             "*://*/api/users/*/recommendations/?*seed*",
             "*://*/api/users/*/events/10019",
-            "*://*/api/users/*/events/10019?*",
             "*://*/api/users/*/events/*10019",
-            "*://*/api/users/*/events/*10019?*",
-            "*://*/api/users/*/events/*%*",
+            "*://*/api/users/*/events/*%31%30%30%31%39",
+            "*://*/api/users/*/events%2F*10019",
+            "*://*/api/users/*/events%2f*10019",
         ):
             self.assertIn(route, patterns)
         nutzap_rule = next(
@@ -167,12 +167,14 @@ class DeployBunnyTests(unittest.TestCase):
         patterns = [p for t in nutzap_rule["Triggers"] for p in t["PatternMatches"]]
 
         def bunny_url_matches(pattern: str, url: str) -> bool:
+            # Bunny evaluates URL triggers against the request URL without query string.
+            url_without_query = url.split("?", 1)[0]
             if pattern.startswith("pattern:"):
-                # Translate our Lua subset (`%%` -> `%`, standard regex classes/quantifiers)
-                lua = pattern[len("pattern:"):].replace("%%", "%")
-                return re.search(lua, url) is not None
+                # Translate our Lua subset (`%%` -> `%`, `%+` -> `\+`).
+                lua = pattern[len("pattern:"):].replace("%%", "%").replace("%+", r"\+")
+                return re.search(lua, url_without_query) is not None
             regex = "^" + re.escape(pattern).replace(r"\*", ".*") + "$"
-            return re.match(regex, url) is not None
+            return re.match(regex, url_without_query) is not None
 
         pk = "a" * 64
         for url in (
@@ -180,7 +182,11 @@ class DeployBunnyTests(unittest.TestCase):
             f"https://api.divine.video/api/users/{pk}/events/10019?fresh=1",
             f"https://api.divine.video/api/users/{pk}/events/010019",
             f"https://api.divine.video/api/users/{pk}/events/+10019",
+            f"https://api.divine.video/api/users/{pk}/events/%2B10019",
             f"https://api.divine.video/api/users/{pk}/events/%31%30%30%31%39",
+            f"https://api.divine.video/api/users/{pk}/events/1001%39",
+            f"https://api.divine.video/api/users/{pk}/events%2F10019",
+            f"https://api.divine.video/api/users/{pk}/events%2f%31%30%30%31%39",
             f"https://api.divine.video//api//users/{pk}//events//10019/",
             f"https://api.divine.video/%61pi/users/{pk}/events/10019",
             f"https://api.divine.video/api/%75sers/{pk}/events/10019",
@@ -191,8 +197,11 @@ class DeployBunnyTests(unittest.TestCase):
 
         for url in (
             f"https://api.divine.video/api/users/{pk}/events/10002",
+            f"https://api.divine.video/api/users/{pk}/events/%31%30%30%30%32",
+            f"https://api.divine.video/api/users/{pk}/events%2F10002",
+            f"https://api.divine.video/api/users/{pk}/%65vents/10002",
             f"https://api.divine.video/api/videos/{pk}/zaps",
-            f"https://api.divine.video/api/users/{pk}/videos?cursor=foo%20bar/baz",
+            f"https://api.divine.video/api/users/{pk}/videos?cursor=foo%2F10019",
         ):
             self.assertFalse(any(bunny_url_matches(p, url) for p in patterns), f"should not match {url}")
 

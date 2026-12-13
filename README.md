@@ -116,6 +116,7 @@ Caching is decided per request:
 - `/.well-known/*` and ActivityPub paths on public Divine hosts, plus WebSocket
   upgrades, are passed uncached.
 - Public API GET requests on `api.divine.video` (excluding `/api/docs`,
+  `/api/users/{pubkey}/events/10019` NIP-61 nutzap payment routing,
   authenticated, and WebSocket requests) are cacheable with a 30-second fallback TTL.
 - Other passthrough responses are cacheable; the Fastly 0.13 `stale-if-error`
   default is disabled so origin 5xx responses keep surfacing.

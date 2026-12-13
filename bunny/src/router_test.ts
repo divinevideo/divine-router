@@ -2240,21 +2240,56 @@ Deno.test("kind-10019 nutzap info passes uncached without stale-if-error while v
   assertEquals(mwPrivateResp.headers.get("surrogate-control"), null);
   assertEquals(mwPrivateResp.headers.get("cdn-tag"), null);
 
-  // Simulate a Pull Zone with a pre-populated stale cache entry and an origin 503.
-  // Because deploy_bunny.py installs OverrideCacheTime=0 for kind-10019 reads, the
-  // Pull Zone must bypass the populated cache, invoke the origin hooks, and return
-  // the fresh 503 with no-store rather than serving the cached 200.
+  // Simulate a Pull Zone with a pre-populated stale cache entry and an origin 503,
+  // evaluating the ACTUAL kind-10019 Edge Rule patterns from ../deploy_bunny.py
+  // against the request URL (without query string, matching Bunny trigger-path
+  // semantics).
+  const deployPy = Deno.readTextFileSync(new URL("../deploy_bunny.py", import.meta.url));
+  const nutzapRuleBlock = deployPy.match(
+    /"Description":\s*"divine-router: bypass cache for user nutzap info \(kind 10019\)"[\s\S]*?\n\s{8}\},/,
+  )?.[0];
+  assert(nutzapRuleBlock, "expected kind-10019 Edge Rule in bunny/deploy_bunny.py");
+  const deployedNutzapPatterns = Array.from(
+    nutzapRuleBlock.matchAll(/"((?:\*:\/\/|pattern:)[^"]+)"/g),
+    (m) => m[1],
+  );
+  assert(deployedNutzapPatterns.length > 0);
+  const matchesDeployedNutzapRule = (url: string): boolean => {
+    const urlWithoutQuery = url.split("?", 1)[0];
+    return deployedNutzapPatterns.some((pattern) => {
+      if (pattern.startsWith("pattern:")) {
+        const regexStr = pattern
+          .slice("pattern:".length)
+          .replaceAll("%%", "%")
+          .replaceAll("%+", "\\+");
+        return new RegExp(regexStr).test(urlWithoutQuery);
+      }
+      const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*");
+      return new RegExp(`^${escaped}$`).test(urlWithoutQuery);
+    });
+  };
+
+  const encodedSlashNutzapPath = `/api/users/${pubkey}/events%2F10019`;
+  const encodedRelayListPath = `/api/users/${pubkey}/events/%31%30%30%30%32`;
   const populatedCache = new Map<string, Response>([
     [
       `https://api.divine.video${nutzapPath}`,
       new Response('{"kind":10019,"stale":true}', { status: 200 }),
     ],
+    [
+      `https://api.divine.video${encodedSlashNutzapPath}`,
+      new Response('{"kind":10019,"stale":true}', { status: 200 }),
+    ],
+    [
+      `https://api.divine.video${encodedRelayListPath}`,
+      new Response('{"kind":10002,"cached":true}', { status: 200 }),
+    ],
   ]);
   const simulatePullZone = async (
     req: Request,
-    bypassRuleMatched: boolean,
     originResponder: () => Response,
   ): Promise<Response> => {
+    const bypassRuleMatched = matchesDeployedNutzapRule(req.url);
     const cached = populatedCache.get(req.url);
     if (!bypassRuleMatched && cached) {
       return cached.clone();
@@ -2269,16 +2304,29 @@ Deno.test("kind-10019 nutzap info passes uncached without stale-if-error while v
     }
     return await mw.onOriginResponse({ request: originReq, response: originResp });
   };
-  const errResp = await simulatePullZone(
-    new Request(`https://api.divine.video${nutzapPath}`, {
+  for (const path of [nutzapPath, encodedSlashNutzapPath]) {
+    const errResp = await simulatePullZone(
+      new Request(`https://api.divine.video${path}`, {
+        headers: { host: "api.divine.video" },
+      }),
+      () => new Response('{"error":"upstream"}', { status: 503 }),
+    );
+    assertEquals(errResp.status, 503, path);
+    assertEquals(errResp.headers.get("cache-control"), "no-store", path);
+    assertEquals(errResp.headers.get("cdn-cache-control"), "no-store", path);
+  }
+  // Encoded kind-10002 stays cacheable (does NOT match the 10019 bypass rule).
+  assertEquals(
+    matchesDeployedNutzapRule(`https://api.divine.video${encodedRelayListPath}`),
+    false,
+  );
+  const cachedRelayListResp = await simulatePullZone(
+    new Request(`https://api.divine.video${encodedRelayListPath}`, {
       headers: { host: "api.divine.video" },
     }),
-    true,
     () => new Response('{"error":"upstream"}', { status: 503 }),
   );
-  assertEquals(errResp.status, 503);
-  assertEquals(errResp.headers.get("cache-control"), "no-store");
-  assertEquals(errResp.headers.get("cdn-cache-control"), "no-store");
+  assertEquals(cachedRelayListResp.status, 200);
 
   // Candidate API host also enforces no-store on kind-10019 responses.
   const candidateResp = await standalone(
