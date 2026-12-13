@@ -919,32 +919,23 @@ fn should_bypass_cache(host: &str, path: &str) -> bool {
     is_public_divine_host(host) && (path.starts_with("/.well-known/") || is_activitypub_path(path))
 }
 
-fn is_user_nutzap_info_path(path: &str) -> bool {
-    let mut segments = path.split('/');
+fn match_user_nutzap_info_segments(segments: &[String]) -> bool {
+    let refs: Vec<&str> = segments.iter().map(String::as_str).collect();
     matches!(
-        (
-            segments.next(),
-            segments.next(),
-            segments.next(),
-            segments.next(),
-            segments.next(),
-            segments.next(),
-            segments.next(),
-        ),
-        (
-            Some(""),
-            Some("api"),
-            Some("users"),
-            Some(pubkey),
-            Some("events"),
-            Some(kind),
-            None,
-        ) if !pubkey.is_empty() && percent_decode_path(kind).parse::<u16>() == Ok(10019)
+        refs.as_slice(),
+        ["api", "users", pubkey, "events", kind]
+            if !pubkey.is_empty() && kind.parse::<u16>() == Ok(10019)
     )
 }
 
+fn is_user_nutzap_info_path(path: &str) -> bool {
+    match_user_nutzap_info_segments(&normalized_api_path_segments(path))
+        || match_user_nutzap_info_segments(&raw_split_api_path_segments(path))
+}
+
 fn is_uncacheable_payment_api_route(host: &str, path: &str) -> bool {
-    matches!(classify_host(host), HostType::System(ref subdomain) if subdomain == "api")
+    (is_candidate_host(host)
+        || matches!(classify_host(host), HostType::System(ref subdomain) if subdomain == "api"))
         && is_user_nutzap_info_path(path)
 }
 
@@ -1044,7 +1035,11 @@ fn passthrough_cache_mode(
     is_websocket_upgrade: bool,
     backend: &str,
 ) -> PassthroughCacheMode {
-    if is_candidate_host(host) || should_bypass_cache(host, path) || is_websocket_upgrade {
+    if is_candidate_host(host)
+        || should_bypass_cache(host, path)
+        || is_uncacheable_payment_api_route(host, path)
+        || is_websocket_upgrade
+    {
         return PassthroughCacheMode::Pass;
     }
 
@@ -2151,37 +2146,48 @@ mod tests {
     #[test]
     fn nutzap_info_api_route_passes_uncached_with_no_store_and_zaps_route_stays_cacheable() {
         let pubkey = "a".repeat(64);
-        for kind in ["10019", "010019", "+10019", "%31%30%30%31%39"] {
-            let path = format!("/api/users/{pubkey}/events/{kind}");
-            assert!(is_user_nutzap_info_path(&path), "{path}");
-            assert!(is_uncacheable_payment_api_route("api.divine.video", &path));
-            let policy = api_cache_policy("api.divine.video", "GET", &path, false, false);
-            assert_eq!(
-                policy,
-                ApiCachePolicy {
-                    cacheable: false,
-                    fallback_ttl_secs: None,
-                },
-                "{path}"
-            );
-            assert!(!honors_origin_stale_if_error(
+        let uncacheable_paths = [
+            format!("/api/users/{pubkey}/events/10019"),
+            format!("/api/users/{pubkey}/events/010019"),
+            format!("/api/users/{pubkey}/events/+10019"),
+            format!("/api/users/{pubkey}/events/%31%30%30%31%39"),
+            format!("//api//users/{pubkey}//events//10019/"),
+            format!("/%61pi/users/{pubkey}/%65vents/10019"),
+            format!("/api/%75sers/{pubkey}/events/%31%30%30%31%39"),
+            format!("/api/users/{pubkey}/foo/../events/10019"),
+        ];
+        for path in &uncacheable_paths {
+            assert!(is_user_nutzap_info_path(path), "{path}");
+            for host in [
                 "api.divine.video",
-                "GET",
-                &path,
-                false,
-                false,
-                policy,
-            ));
-            let mode = passthrough_cache_mode(
-                "api.divine.video",
-                "GET",
-                &path,
-                false,
-                false,
-                FUNNELCAKE_API_BACKEND,
-            );
-            assert_eq!(mode, PassthroughCacheMode::Pass, "{path}");
-            assert_eq!(stale_if_error_override_secs(mode), None, "{path}");
+                "api2.divine.video",
+                "relay2.divine.video",
+            ] {
+                assert!(
+                    is_uncacheable_payment_api_route(host, path),
+                    "{host} {path}"
+                );
+                let policy = api_cache_policy(host, "GET", path, false, false);
+                assert_eq!(
+                    policy,
+                    ApiCachePolicy {
+                        cacheable: false,
+                        fallback_ttl_secs: None,
+                    },
+                    "{host} {path}"
+                );
+                assert!(!honors_origin_stale_if_error(
+                    host, "GET", path, false, false, policy,
+                ));
+                let backend = if is_candidate_host(host) {
+                    CANDIDATE_API_BACKEND
+                } else {
+                    FUNNELCAKE_API_BACKEND
+                };
+                let mode = passthrough_cache_mode(host, "GET", path, false, false, backend);
+                assert_eq!(mode, PassthroughCacheMode::Pass, "{host} {path}");
+                assert_eq!(stale_if_error_override_secs(mode), None, "{host} {path}");
+            }
         }
 
         // Other replaceable kinds and video zaps stay publicly cacheable.

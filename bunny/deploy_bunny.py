@@ -541,6 +541,40 @@ def configure_api_pull_zone(
                 },
             ],
         },
+        {
+            "Description": "divine-router: bypass cache for user nutzap info (kind 10019)",
+            "Enabled": True,
+            "ActionType": 3,  # OverrideCacheTime
+            "ActionParameter1": "0",
+            "ExtraActions": [
+                {"ActionType": 34},  # DisableRequestCoalescing
+            ],
+            "TriggerMatchingType": 0,  # MatchAny
+            "Triggers": [
+                {
+                    "Type": 0,  # Url
+                    "PatternMatchingType": 0,  # MatchAny
+                    "PatternMatches": [
+                        "*://*/api/users/*/events/10019",
+                        "*://*/api/users/*/events/10019?*",
+                        "*://*/api/users/*/events/*10019",
+                        "*://*/api/users/*/events/*10019?*",
+                        "*://*/api/users/*/events/*%*",
+                    ],
+                },
+                {
+                    "Type": 0,  # Url
+                    "PatternMatchingType": 0,  # MatchAny
+                    "PatternMatches": [
+                        "pattern:/+api/+users/+[^/?]+/+events/+[^/?]*10019",
+                        "pattern:/+api/+users/+[^/?]+/+events/+[^/?]*%%",
+                        "pattern:/+[^/?]*%%[^/?]*/+[^/?]+/+[^/?]+/+[^/?]+/+[^/?]+",
+                        "pattern:/+api/+[^/?]*%%[^/?]*/+[^/?]+/+[^/?]+/+[^/?]+",
+                        "pattern:/+api/+users/+[^/?]+/+[^/?]*%%[^/?]*/+[^/?]+",
+                    ],
+                },
+            ],
+        },
     ]
 
     desired_descriptions = {r["Description"] for r in desired_rules}

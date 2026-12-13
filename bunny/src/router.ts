@@ -423,21 +423,32 @@ export function isRssFeedPath(path: string): boolean {
   return path.startsWith("/feed/");
 }
 
-export function isUserNutzapInfoPath(path: string): boolean {
-  const segments = path.split("/");
-  if (segments.length !== 6) {
+function matchUserNutzapInfoSegments(segments: string[]): boolean {
+  if (segments.length !== 5) {
     return false;
   }
-  const [leading, api, users, pubkey, events, kind] = segments;
-  if (leading !== "" || api !== "api" || users !== "users" || !pubkey || events !== "events" || !kind) {
+  const [api, users, pubkey, events, kind] = segments;
+  if (api !== "api" || users !== "users" || !pubkey || events !== "events" || !kind) {
     return false;
   }
-  const decoded = decodeApiPath(kind);
-  if (!/^\+?\d+$/.test(decoded)) {
+  if (!/^\+?\d+$/.test(kind)) {
     return false;
   }
-  const parsed = Number(decoded);
+  const parsed = Number(kind);
   return Number.isSafeInteger(parsed) && parsed === 10019;
+}
+
+export function isUserNutzapInfoPath(path: string): boolean {
+  return (
+    matchUserNutzapInfoSegments(normalizedApiPathSegments(path)) ||
+    matchUserNutzapInfoSegments(rawSplitApiPathSegments(path))
+  );
+}
+
+export function isUncacheablePaymentApiRoute(host: string, path: string): boolean {
+  const classified = classifyHost(host);
+  const isApiHost = classified.kind === "System" && classified.subdomain === "api";
+  return (isCandidateHost(host) || isApiHost) && isUserNutzapInfoPath(path);
 }
 
 export function apiCachePolicy(
@@ -504,7 +515,12 @@ export function passthroughCacheMode(
   isWebsocketUpgrade: boolean,
   backend: BackendName | string,
 ): PassthroughCacheMode {
-  if (isCandidateHost(host) || shouldBypassCache(host, path) || isWebsocketUpgrade) {
+  if (
+    isCandidateHost(host) ||
+    shouldBypassCache(host, path) ||
+    isUncacheablePaymentApiRoute(host, path) ||
+    isWebsocketUpgrade
+  ) {
     return { kind: "Pass" };
   }
 

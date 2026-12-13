@@ -96,8 +96,19 @@ class DeployBunnyTests(unittest.TestCase):
             "*://*/api/users/*/recommendations/?*preferred_languages*",
             "*://*/api/users/*/recommendations?*seed*",
             "*://*/api/users/*/recommendations/?*seed*",
+            "*://*/api/users/*/events/10019",
+            "*://*/api/users/*/events/10019?*",
+            "*://*/api/users/*/events/*10019",
+            "*://*/api/users/*/events/*10019?*",
+            "*://*/api/users/*/events/*%*",
         ):
             self.assertIn(route, patterns)
+        nutzap_rule = next(
+            r for r in rules if r["Description"] == "divine-router: bypass cache for user nutzap info (kind 10019)"
+        )
+        self.assertEqual(nutzap_rule["ActionType"], 3)
+        self.assertEqual(nutzap_rule["ActionParameter1"], "0")
+        self.assertIn({"ActionType": 34}, nutzap_rule.get("ExtraActions", []))
         header_actions = []
         for r in rules:
             actions = [(r["ActionType"], r.get("ActionParameter1"))] + [
@@ -145,6 +156,45 @@ class DeployBunnyTests(unittest.TestCase):
             deploy_bunny.user_agent_pattern("sample-bot/2."),
             "pattern:[sS][aA][mM][pP][lL][eE]%-[bB][oO][tT]/2%.",
         )
+
+    def test_nutzap_info_edge_rule_matches_canonical_and_variant_urls(self):
+        client = FakeClient(scripts=[{"Id": 1, "Name": "x", "ScriptType": 1}])
+        self.assertEqual(self._run(client, "standalone"), 0)
+        rules = [body for _, path, body in client.calls if path.endswith("/edgerules/addOrUpdate")]
+        nutzap_rule = next(
+            r for r in rules if r["Description"] == "divine-router: bypass cache for user nutzap info (kind 10019)"
+        )
+        patterns = [p for t in nutzap_rule["Triggers"] for p in t["PatternMatches"]]
+
+        def bunny_url_matches(pattern: str, url: str) -> bool:
+            if pattern.startswith("pattern:"):
+                # Translate our Lua subset (`%%` -> `%`, standard regex classes/quantifiers)
+                lua = pattern[len("pattern:"):].replace("%%", "%")
+                return re.search(lua, url) is not None
+            regex = "^" + re.escape(pattern).replace(r"\*", ".*") + "$"
+            return re.match(regex, url) is not None
+
+        pk = "a" * 64
+        for url in (
+            f"https://api.divine.video/api/users/{pk}/events/10019",
+            f"https://api.divine.video/api/users/{pk}/events/10019?fresh=1",
+            f"https://api.divine.video/api/users/{pk}/events/010019",
+            f"https://api.divine.video/api/users/{pk}/events/+10019",
+            f"https://api.divine.video/api/users/{pk}/events/%31%30%30%31%39",
+            f"https://api.divine.video//api//users/{pk}//events//10019/",
+            f"https://api.divine.video/%61pi/users/{pk}/events/10019",
+            f"https://api.divine.video/api/%75sers/{pk}/events/10019",
+            f"https://api.divine.video/api/users/{pk}/%65vents/10019",
+            f"https://api.divine.video/api/users/{pk}/foo/../events/10019",
+        ):
+            self.assertTrue(any(bunny_url_matches(p, url) for p in patterns), f"should match {url}")
+
+        for url in (
+            f"https://api.divine.video/api/users/{pk}/events/10002",
+            f"https://api.divine.video/api/videos/{pk}/zaps",
+            f"https://api.divine.video/api/users/{pk}/videos?cursor=foo%20bar/baz",
+        ):
+            self.assertFalse(any(bunny_url_matches(p, url) for p in patterns), f"should not match {url}")
 
 
 if __name__ == "__main__":
