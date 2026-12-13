@@ -2163,6 +2163,7 @@ Deno.test("kind-10019 nutzap info passes uncached without stale-if-error while v
     `/api/users/${pubkey}/events/%31%30%30%31%39`,
     `/api/users/${pubkey}/events/1001%39`,
     `/api/users/${pubkey}/events/100%319`,
+    `/api/users/${pubkey}/events/%311019`,
   ];
   for (const path of uncacheablePaths) {
     assertEquals(isUserNutzapInfoPath(path), true, path);
@@ -2241,8 +2242,8 @@ Deno.test("kind-10019 nutzap info passes uncached without stale-if-error while v
 
   // Simulate a Pull Zone with a pre-populated stale cache entry and an origin 503,
   // evaluating the ACTUAL kind-10019 Edge Rule patterns from ../deploy_bunny.py
-  // against the request URL (without query string, matching Bunny trigger-path
-  // semantics).
+  // against the full raw request URL (including query string and unnormalized
+  // dot-segments) before constructing `Request`.
   const deployPy = Deno.readTextFileSync(new URL("../deploy_bunny.py", import.meta.url));
   const nutzapRuleBlock = deployPy.match(
     /"Description":\s*"divine-router: bypass cache for user nutzap info \(kind 10019\)"[\s\S]*?\n\s{8}\},/,
@@ -2271,6 +2272,7 @@ Deno.test("kind-10019 nutzap info passes uncached without stale-if-error while v
   const otherKind11019Path = `/api/users/${pubkey}/events/11019`;
   const malformedKind19Path = `/api/users/${pubkey}/events/malformed19`;
   const repeatedSlashNutzapPath = `/api//users/${pubkey}/events/10019`;
+  const encodedDotPrefixedVideoPath = `/api/videos/%2eordinary`;
   const encodedVideoEnding19Path = `/api/videos%2F${"b".repeat(62)}19`;
   const encodedListUsers19Path = `/api/lists/${pubkey}/users%2F19`;
   const videoZapsPath = `/api/videos/${pubkey}/zaps`;
@@ -2278,9 +2280,11 @@ Deno.test("kind-10019 nutzap info passes uncached without stale-if-error while v
     ...uncacheablePaths,
     `/api/users/${pubkey}/events/10019?fresh=1`,
     `/api/users/${pubkey}/events/1001%39?fresh=1`,
+    `/api/users/${pubkey}/events/%311019?fresh=1`,
     `/api/users/${pubkey}/events/./10019`,
     `/api/users/${pubkey}/events/%2e/10019`,
     `/api/foo/../users/${pubkey}/events/10019`,
+    `/api/foo/%2e%2e/users/${pubkey}/events/10019`,
   ];
 
   // Model fresh and expired (stale-if-error eligible) entries separately and
@@ -2342,6 +2346,7 @@ Deno.test("kind-10019 nutzap info passes uncached without stale-if-error while v
         otherKind11019Path,
         malformedKind19Path,
         repeatedSlashNutzapPath,
+        encodedDotPrefixedVideoPath,
         encodedVideoEnding19Path,
         encodedListUsers19Path,
         videoZapsPath,

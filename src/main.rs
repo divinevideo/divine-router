@@ -919,6 +919,42 @@ fn should_bypass_cache(host: &str, path: &str) -> bool {
     is_public_divine_host(host) && (path.starts_with("/.well-known/") || is_activitypub_path(path))
 }
 
+fn matches_nutzap_kind_segment(raw_kind: &str) -> bool {
+    // Match the exact same kind predicate as Bunny's Pull Zone Edge Rule
+    // (Triggers 1-3 in bunny/deploy_bunny.py):
+    // 1. Exact literal 10019 with optional leading '+' and leading '0's.
+    let without_plus = raw_kind.strip_prefix('+').unwrap_or(raw_kind);
+    let trimmed_zeros = without_plus.trim_start_matches('0');
+    if trimmed_zeros == "10019" {
+        return true;
+    }
+
+    // 2. Percent-encoded 10019 spellings restricted to [+019%23bB] with at
+    //    least one '%' and ending in 19 / 1%39 / %319 / %31%39. Keeps Fastly,
+    //    Bunny router, and Bunny Pull Zone pre-cache rules 1-to-1 identical
+    //    (e.g., %311019 is treated uniformly as Pass/no-store by all layers).
+    if !raw_kind.bytes().all(|b| {
+        matches!(
+            b,
+            b'+' | b'0' | b'1' | b'9' | b'%' | b'2' | b'3' | b'b' | b'B'
+        )
+    }) {
+        return false;
+    }
+    if raw_kind.ends_with("1%39") || raw_kind.ends_with("%319") || raw_kind.ends_with("%31%39") {
+        return true;
+    }
+    if let Some(prefix) = raw_kind.strip_suffix("19") {
+        let bytes = prefix.as_bytes();
+        return bytes.windows(3).any(|w| {
+            w[0] == b'%'
+                && matches!(w[1], b'2' | b'3')
+                && matches!(w[2], b'0' | b'1' | b'9' | b'b' | b'B')
+        });
+    }
+    false
+}
+
 fn is_user_nutzap_info_path(path: &str) -> bool {
     let Some(rest) = path.strip_prefix('/') else {
         return false;
@@ -940,7 +976,7 @@ fn is_user_nutzap_info_path(path: &str) -> bool {
             Some("events"),
             Some(kind),
             None
-        ) if !pubkey.is_empty() && percent_decode_path(kind).parse::<u16>() == Ok(10019)
+        ) if !pubkey.is_empty() && matches_nutzap_kind_segment(kind)
     )
 }
 
@@ -2165,6 +2201,7 @@ mod tests {
             format!("/api/users/{pubkey}/events/%31%30%30%31%39"),
             format!("/api/users/{pubkey}/events/1001%39"),
             format!("/api/users/{pubkey}/events/100%319"),
+            format!("/api/users/{pubkey}/events/%311019"),
         ];
         for path in &uncacheable_paths {
             assert!(is_user_nutzap_info_path(path), "{path}");

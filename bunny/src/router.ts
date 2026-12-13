@@ -423,6 +423,24 @@ export function isRssFeedPath(path: string): boolean {
   return path.startsWith("/feed/");
 }
 
+function matchesNutzapKindSegment(rawKind: string): boolean {
+  // Match the exact same kind predicate as Fastly and Bunny's Pull Zone Edge Rule
+  // (Triggers 1-3 in bunny/deploy_bunny.py):
+  // 1. Exact literal 10019 with optional leading '+' and leading '0's.
+  if (/^\+?0*10019$/.test(rawKind)) {
+    return true;
+  }
+  // 2. Percent-encoded 10019 spellings restricted to [+019%23bB] with at least
+  //    one '%' and ending in 19 / 1%39 / %319 / %31%39.
+  if (!/^[+019%23bB]+$/.test(rawKind)) {
+    return false;
+  }
+  if (rawKind.endsWith("1%39") || rawKind.endsWith("%319") || rawKind.endsWith("%31%39")) {
+    return true;
+  }
+  return rawKind.endsWith("19") && /%[23][019bB]/.test(rawKind.slice(0, -2));
+}
+
 export function isUserNutzapInfoPath(path: string): boolean {
   const pathname = path.split("?", 1)[0];
   if (!pathname.startsWith("/")) {
@@ -436,12 +454,7 @@ export function isUserNutzapInfoPath(path: string): boolean {
   if (api !== "api" || users !== "users" || !pubkey || events !== "events" || !rawKind) {
     return false;
   }
-  const decodedKind = decodeApiPath(rawKind);
-  if (!/^\+?\d+$/.test(decodedKind)) {
-    return false;
-  }
-  const parsed = Number(decodedKind);
-  return Number.isSafeInteger(parsed) && parsed === 10019;
+  return matchesNutzapKindSegment(rawKind);
 }
 
 export function isUncacheablePaymentApiRoute(host: string, path: string): boolean {

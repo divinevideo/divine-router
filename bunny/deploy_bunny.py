@@ -552,20 +552,23 @@ def configure_api_pull_zone(
             "TriggerMatchingType": 0,  # MatchAny
             "Triggers": [
                 {
-                    # Exact single-slash literal 10019 (with optional '+' and leading zeros),
-                    # bare or with a query string. Rejects literal non-10019 kinds such as
-                    # 11019, malformed19, and 10002.
+                    # Exact single-slash literal 10019 (with optional '+' and leading zeros,
+                    # bare or with query string) plus complete literal dot-segments ('.' or
+                    # '..' bounded by '/', '?', or end of URL before '?').
                     "Type": 0,  # Url
                     "PatternMatchingType": 0,  # MatchAny
                     "PatternMatches": [
                         "pattern:^https?://[^/?]+/api/users/[^/?]+/events/%+?0*10019$",
                         "pattern:^https?://[^/?]+/api/users/[^/?]+/events/%+?0*10019%?",
+                        "pattern:^https?://[^/?]+[^?]*/%.%.?[/%?]",
+                        "pattern:^https?://[^/?]+[^?]*/%.%.?$",
                     ],
                 },
                 {
                     # Percent-encoded 10019 spellings (bare path): restricted to the
                     # characters that can encode '+', '0', '1', '9' with at least one '%'
-                    # and ending in 19 / 1%39 / %319 / %31%39.
+                    # and ending in 19 / 1%39 / %319 / %31%39. Matches Fastly/Bunny
+                    # matches_nutzap_kind_segment 1-to-1.
                     "Type": 0,  # Url
                     "PatternMatchingType": 0,  # MatchAny
                     "PatternMatches": [
@@ -587,18 +590,24 @@ def configure_api_pull_zone(
                     ],
                 },
                 {
-                    # Bypass cache for any path containing dot-segments (before '?') so raw
-                    # URLs like /api/users/{pk}/events/./10019 or /%2e/ that Deno's WHATWG
-                    # URL parser normalizes to /api/users/{pk}/events/10019 never hit a
-                    # cached response before origin hooks run.
+                    # Complete percent-encoded dot-segments ('.' or '..') bounded by '/' or
+                    # '?' before any query string (never matching prefixes like /%2eordinary).
                     "Type": 0,  # Url
                     "PatternMatchingType": 0,  # MatchAny
                     "PatternMatches": [
-                        "pattern:^https?://[^/?]+[^?]*/%.$",
-                        "pattern:^https?://[^/?]+[^?]*/%./",
-                        "pattern:^https?://[^/?]+[^?]*/%.%.$",
-                        "pattern:^https?://[^/?]+[^?]*/%.%./",
-                        "pattern:^https?://[^/?]+[^?]*/%.?%%2[eE]",
+                        "pattern:^https?://[^/?]+[^?]*/%.?%%2[eE][/%?]",
+                        "pattern:^https?://[^/?]+[^?]*/%%2[eE]%.[/%?]",
+                        "pattern:^https?://[^/?]+[^?]*/%%2[eE]%%2[eE][/%?]",
+                    ],
+                },
+                {
+                    # Complete percent-encoded dot-segments ('.' or '..') at end of URL.
+                    "Type": 0,  # Url
+                    "PatternMatchingType": 0,  # MatchAny
+                    "PatternMatches": [
+                        "pattern:^https?://[^/?]+[^?]*/%.?%%2[eE]$",
+                        "pattern:^https?://[^/?]+[^?]*/%%2[eE]%.$",
+                        "pattern:^https?://[^/?]+[^?]*/%%2[eE]%%2[eE]$",
                     ],
                 },
             ],

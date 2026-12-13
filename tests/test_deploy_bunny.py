@@ -101,7 +101,7 @@ class DeployBunnyTests(unittest.TestCase):
             "*://*/api/users/*/recommendations?*seed*",
             "*://*/api/users/*/recommendations/?*seed*",
             "pattern:^https?://[^/?]+/api/users/[^/?]+/events/%+?0*10019$",
-            "pattern:^https?://[^/?]+[^?]*/%./",
+            "pattern:^https?://[^/?]+[^?]*/%.%.?[/%?]",
         ):
             self.assertIn(route, patterns)
         nutzap_rule = next(
@@ -192,9 +192,16 @@ class DeployBunnyTests(unittest.TestCase):
             f"https://api.divine.video/api/users/{pk}/events/1001%39",
             f"https://api.divine.video/api/users/{pk}/events/1001%39?fresh=1",
             f"https://api.divine.video/api/users/{pk}/events/100%319",
+            f"https://api.divine.video/api/users/{pk}/events/%311019",
+            f"https://api.divine.video/api/users/{pk}/events/%311019?fresh=1",
             f"https://api.divine.video/api/users/{pk}/events/./10019",
             f"https://api.divine.video/api/users/{pk}/events/%2e/10019",
+            f"https://api.divine.video/api/users/{pk}/events/.?fresh=1",
+            f"https://api.divine.video/api/users/{pk}/events/..?fresh=1",
+            f"https://api.divine.video/api/users/{pk}/events/%2e?fresh=1",
+            f"https://api.divine.video/api/users/{pk}/events/%2e.",
             f"https://api.divine.video/api/foo/../users/{pk}/events/10019",
+            f"https://api.divine.video/api/foo/%2e%2e/users/{pk}/events/10019",
         ):
             self.assertTrue(any(bunny_url_matches(p, url) for p in patterns), f"should match {url}")
 
@@ -205,6 +212,7 @@ class DeployBunnyTests(unittest.TestCase):
             f"https://api.divine.video/api/users/{pk}/events/malformed19",
             f"https://api.divine.video/api//users/{pk}/events/10019",
             f"https://api.divine.video/api/users/{pk}/events/10019/",
+            f"https://api.divine.video/api/videos/%2eordinary",
             f"https://api.divine.video/api/videos/{video_ending_19}",
             f"https://api.divine.video/api/videos%2F{video_ending_19}",
             f"https://api.divine.video/api/lists/{pk}/users%2F19",
