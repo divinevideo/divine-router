@@ -8,7 +8,7 @@ Deno/TypeScript port of `divine-router` (`src/main.rs`) for evaluating **Bunny E
 
 | File | Mode | When to use |
 | --- | --- | --- |
-| `src/main.ts` | **Standalone Edge Script** (`BunnySDK.net.http.serve`) | Direct script or local testing of the full multi-backend router, including WebFinger, NIP-05, ATProto DID, and profile routing. |
+| `src/main.ts` | **Standalone Edge Script** (`BunnySDK.net.http.serve`) | Dashboard preview or local testing of the full multi-backend router, including WebFinger, NIP-05, ATProto DID, and profile routing. |
 | `src/middleware.ts` | **Pull Zone Middleware** (`BunnySDK.net.http.servePullZone`) | Cached API traffic. `onClientRequest` runs on every request, including cache hits. Only kind-10019 payment lookups are proxied directly by that hook. |
 | `src/dev_server.ts` | Local Deno HTTP server | Local verification using `../kv_usernames.json`. |
 
@@ -36,7 +36,7 @@ curl -H 'Host: api.divine.video' http://127.0.0.1:8787/api/videos
 
 `api.divine.video` is the cleanest first cutover target because it has **zero Fastly backend or KV dependencies** (it only routes to GKE `relay.divine.video`, `relay2.divine.video`, `api-relay-prod.divine.video`, and Cloudflare `sounds.divine.video`).
 
-1. **Create a Pull Zone Middleware Edge Script** from `src/middleware.ts` with default origin `https://relay.divine.video`. Use the standalone script's direct endpoint for comparison.
+1. **Create a Pull Zone Middleware Edge Script** from `src/middleware.ts` with default origin `https://relay.divine.video`. Use the local standalone server for comparison.
 2. **Set staging environment variable** (staging only — remove before production cutover if sharing the Pull Zone across multiple hosts):
    - `PUBLIC_HOST_OVERRIDE=api.divine.video` so requests arriving on `*.bunny.run` or `*.b-cdn.net` execute the exact `api.divine.video` routing rules (`mobile_api`, `sound_proxy`, `funnelcake_api`).
 3. **Configure the fronting Bunny Pull Zone** to match Fastly's cache contract:
@@ -75,7 +75,7 @@ python3 bunny/deploy_bunny.py --name divine-router-api-middleware --mode middlew
 
 Use a dedicated middleware script per Pull Zone. Publishing updates every attached zone, and the deploy helper manages one Pull Zone at a time. The helper checks the bundle for the client hook and confirms the attachment before updating variables or publishing. It then applies the Pull Zone settings and Edge Rules above.
 
-For an existing cached standalone setup, use a middleware Pull Zone before moving API traffic to this revision. Standalone deployments are for direct script endpoints.
+Use middleware for hosted API traffic. For a cached standalone setup, move traffic to a middleware Pull Zone before adopting this revision. Use the Bunny dashboard preview or the local Deno server for standalone testing. Bunny's public script URLs are [backed by Pull Zones](https://bunny.net/docs/domains#edge-scripting).
 
 The Funnelcake origin must include [kind-10019 support](https://github.com/divinevideo/divine-funnelcake/pull/1776). Its `/api` HTTPRoute has no URL rewrite. Axum expects literal `api`, `users`, and `events` segments separated by single slashes and percent-decodes the path parameters. Kind spellings such as `010019`, `+10019`, `%2B10019`, and `%31%30%30%31%39` select the same payment route.
 

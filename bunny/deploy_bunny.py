@@ -5,7 +5,7 @@
 """Deploy divine-router to Bunny Edge Scripting (Standalone or Pull Zone Middleware).
 
 Examples:
-    # Deploy a direct Standalone Edge Script for staging evaluation:
+    # Publish a Standalone Edge Script for dashboard preview:
     python3 bunny/deploy_bunny.py \\
         --name divine-router-api-standalone \\
         --mode standalone \\
@@ -629,7 +629,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     details = client.request("GET", f"/compute/script/{script_id}")
     linked = details.get("LinkedPullZones") or []
     if args.mode == "standalone" and linked:
-        print("error: deploy a middleware script for cached Pull Zones, or use a direct standalone script", file=sys.stderr)
+        print("error: use middleware for hosted Pull Zones or an unlinked standalone script for dashboard preview", file=sys.stderr)
         return 2
     if len(linked) > 1:
         # Publishing changes every linked zone, but this command manages just one.
@@ -639,9 +639,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     client.request("POST", f"/compute/script/{script_id}/code", {"Code": code})
     client.request("POST", f"/compute/script/{script_id}/publish", {"Note": args.note})
     script = client.request("GET", f"/compute/script/{script_id}")
-    print(f"Published Edge Script id={script_id} defaultHostname={script.get('DefaultHostname')}")
     if args.mode == "standalone":
+        print(f"Published standalone Edge Script id={script_id} for dashboard preview")
         return 0
+    print(f"Published Edge Script id={script_id} defaultHostname={script.get('DefaultHostname')}")
 
     pull_zone_id: Optional[int] = None
     linked = script.get("LinkedPullZones") or []
