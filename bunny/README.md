@@ -81,6 +81,8 @@ The Funnelcake origin must include [kind-10019 support](https://github.com/divin
 
 In staging, exercise a prepopulated fresh and expired payment URL with an origin `503`. Both requests should return `503` and `no-store`. Include an encoded kind, a dot-segment spelling, and a query string. Verify that repeated slashes and a kind such as `11019` pass through the client hook, and that kind `10002` and video-zap reads still produce native cache hits. This also verifies the hosted hook runs at the configured phase.
 
+When [rolling back a Bunny deployment](https://bunny.net/docs/scripting/deployments), select a revision with the client hook. Before rolling back to an older revision without the hook, restore a Pull Zone bypass for payment lookups or move payment traffic to Fastly.
+
 ## Deliberate differences from Fastly
 
 These are intentional and covered by `bunny/src/router_test.ts`:
