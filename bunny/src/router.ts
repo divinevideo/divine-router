@@ -423,26 +423,24 @@ export function isRssFeedPath(path: string): boolean {
   return path.startsWith("/feed/");
 }
 
-function matchUserNutzapInfoSegments(segments: string[]): boolean {
+export function isUserNutzapInfoPath(path: string): boolean {
+  if (path.endsWith("/")) {
+    return false;
+  }
+  const segments = path.split("/").filter((s) => s.length > 0);
   if (segments.length !== 5) {
     return false;
   }
-  const [api, users, pubkey, events, kind] = segments;
-  if (api !== "api" || users !== "users" || !pubkey || events !== "events" || !kind) {
+  const [api, users, pubkey, events, rawKind] = segments;
+  if (api !== "api" || users !== "users" || !pubkey || events !== "events" || !rawKind) {
     return false;
   }
-  if (!/^\+?\d+$/.test(kind)) {
+  const decodedKind = decodeApiPath(rawKind);
+  if (!/^\+?\d+$/.test(decodedKind)) {
     return false;
   }
-  const parsed = Number(kind);
+  const parsed = Number(decodedKind);
   return Number.isSafeInteger(parsed) && parsed === 10019;
-}
-
-export function isUserNutzapInfoPath(path: string): boolean {
-  return (
-    matchUserNutzapInfoSegments(normalizedApiPathSegments(path)) ||
-    matchUserNutzapInfoSegments(rawSplitApiPathSegments(path))
-  );
 }
 
 export function isUncacheablePaymentApiRoute(host: string, path: string): boolean {

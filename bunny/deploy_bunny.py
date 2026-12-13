@@ -555,55 +555,14 @@ def configure_api_pull_zone(
                     "Type": 0,  # Url
                     "PatternMatchingType": 0,  # MatchAny
                     "PatternMatches": [
-                        "*://*/api/users/*/events/10019",
-                        "pattern:/+api/+users/+[^/]+/+events/+[^/]*19/*$",
-                        "pattern:/+api/+users/+[^/]+/+events/+[^/]*1%%39/*$",
-                        "pattern:/+api/+users/+[^/]+/+events/+[^/]*%%319/*$",
-                        "pattern:/+api/+users/+[^/]+/+events/+[^/]*%%31%%39/*$",
-                    ],
-                },
-                {
-                    "Type": 0,  # Url
-                    "PatternMatchingType": 0,  # MatchAny
-                    "PatternMatches": [
-                        "pattern:/+api/+users/+[^/]+/+events%%2[fF][^/]*19/*$",
-                        "pattern:/+api/+users/+[^/]+/+events%%2[fF][^/]*1%%39/*$",
-                        "pattern:/+api/+users/+[^/]+/+events%%2[fF][^/]*%%319/*$",
-                        "pattern:/+api/+users/+[^/]+/+events%%2[fF][^/]*%%31%%39/*$",
-                        "pattern:/+api/+users/+[^/]+/+[^/]*%%[^/]*%%2[fF][^/]*19/*$",
-                    ],
-                },
-                {
-                    "Type": 0,  # Url
-                    "PatternMatchingType": 0,  # MatchAny
-                    "PatternMatches": [
-                        "pattern:/+api/+users/+[^/]+/+[^/]*%%[^/]*/+[^/]*19/*$",
-                        "pattern:/+api/+users/+[^/]+/+[^/]*%%[^/]*/+[^/]*1%%39/*$",
-                        "pattern:/+api/+users/+[^/]+/+[^/]*%%[^/]*/+[^/]*%%319/*$",
-                        "pattern:/+api/+users/+[^/]+/+[^/]*%%[^/]*/+[^/]*%%31%%39/*$",
-                        "pattern:/+api/+users/+[^/]+/+[^/]*%%[^/]*%%2[fF][^/]*%%31%%39/*$",
-                    ],
-                },
-                {
-                    "Type": 0,  # Url
-                    "PatternMatchingType": 0,  # MatchAny
-                    "PatternMatches": [
-                        "pattern:/+[^/]*%%[^/]*/+[^/]+/+[^/]+/+[^/]+/+[^/]*19/*$",
-                        "pattern:/+[^/]*%%[^/]*/+[^/]+/+[^/]+/+[^/]+/+[^/]*1%%39/*$",
-                        "pattern:/+[^/]*%%[^/]*/+[^/]+/+[^/]+/+[^/]+/+[^/]*%%319/*$",
-                        "pattern:/+[^/]*%%[^/]*/+[^/]+/+[^/]+/+[^/]+/+[^/]*%%31%%39/*$",
-                        "pattern:/+api/+[^/]*%%[^/]*/+[^/]+/+[^/]+/+[^/]*19/*$",
-                    ],
-                },
-                {
-                    "Type": 0,  # Url
-                    "PatternMatchingType": 0,  # MatchAny
-                    "PatternMatches": [
-                        "pattern:/+api/+[^/]*%%[^/]*/+[^/]+/+[^/]+/+[^/]*1%%39/*$",
-                        "pattern:/+api/+[^/]*%%[^/]*/+[^/]+/+[^/]+/+[^/]*%%319/*$",
-                        "pattern:/+api/+[^/]*%%[^/]*/+[^/]+/+[^/]+/+[^/]*%%31%%39/*$",
-                        "pattern:users.*%%2[fF].*19/*$",
-                        "pattern:users.*%%2[fF].*%%31%%39/*$",
+                        # Matches every path accepted by is_user_nutzap_info_path /
+                        # isUserNutzapInfoPath: /api/users/{pubkey}/events/{kind}
+                        # (including repeated slashes) where percent-decoded {kind}
+                        # parses as u16 == 10019 (must end in 19, 1%39, %319, or %31%39).
+                        "pattern:^https?://[^/]+/+api/+users/+[^/]+/+events/+[^/]*19$",
+                        "pattern:^https?://[^/]+/+api/+users/+[^/]+/+events/+[^/]*1%%39$",
+                        "pattern:^https?://[^/]+/+api/+users/+[^/]+/+events/+[^/]*%%319$",
+                        "pattern:^https?://[^/]+/+api/+users/+[^/]+/+events/+[^/]*%%31%%39$",
                     ],
                 },
             ],

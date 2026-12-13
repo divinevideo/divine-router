@@ -919,18 +919,16 @@ fn should_bypass_cache(host: &str, path: &str) -> bool {
     is_public_divine_host(host) && (path.starts_with("/.well-known/") || is_activitypub_path(path))
 }
 
-fn match_user_nutzap_info_segments(segments: &[String]) -> bool {
-    let refs: Vec<&str> = segments.iter().map(String::as_str).collect();
-    matches!(
-        refs.as_slice(),
-        ["api", "users", pubkey, "events", kind]
-            if !pubkey.is_empty() && kind.parse::<u16>() == Ok(10019)
-    )
-}
-
 fn is_user_nutzap_info_path(path: &str) -> bool {
-    match_user_nutzap_info_segments(&normalized_api_path_segments(path))
-        || match_user_nutzap_info_segments(&raw_split_api_path_segments(path))
+    if path.ends_with('/') {
+        return false;
+    }
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    matches!(
+        segments.as_slice(),
+        ["api", "users", pubkey, "events", kind]
+            if !pubkey.is_empty() && percent_decode_path(kind).parse::<u16>() == Ok(10019)
+    )
 }
 
 fn is_uncacheable_payment_api_route(host: &str, path: &str) -> bool {
@@ -2150,11 +2148,11 @@ mod tests {
             format!("/api/users/{pubkey}/events/10019"),
             format!("/api/users/{pubkey}/events/010019"),
             format!("/api/users/{pubkey}/events/+10019"),
+            format!("/api/users/{pubkey}/events/%2B10019"),
             format!("/api/users/{pubkey}/events/%31%30%30%31%39"),
-            format!("//api//users/{pubkey}//events//10019/"),
-            format!("/%61pi/users/{pubkey}/%65vents/10019"),
-            format!("/api/%75sers/{pubkey}/events/%31%30%30%31%39"),
-            format!("/api/users/{pubkey}/foo/../events/10019"),
+            format!("/api/users/{pubkey}/events/1001%39"),
+            format!("/api/users/{pubkey}/events/100%319"),
+            format!("//api//users/{pubkey}//events//10019"),
         ];
         for path in &uncacheable_paths {
             assert!(is_user_nutzap_info_path(path), "{path}");

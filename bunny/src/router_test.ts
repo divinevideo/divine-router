@@ -2159,11 +2159,11 @@ Deno.test("kind-10019 nutzap info passes uncached without stale-if-error while v
     `/api/users/${pubkey}/events/10019`,
     `/api/users/${pubkey}/events/010019`,
     `/api/users/${pubkey}/events/+10019`,
+    `/api/users/${pubkey}/events/%2B10019`,
     `/api/users/${pubkey}/events/%31%30%30%31%39`,
-    `//api//users/${pubkey}//events//10019/`,
-    `/%61pi/users/${pubkey}/%65vents/10019`,
-    `/api/%75sers/${pubkey}/events/%31%30%30%31%39`,
-    `/api/users/${pubkey}/foo/../events/10019`,
+    `/api/users/${pubkey}/events/1001%39`,
+    `/api/users/${pubkey}/events/100%319`,
+    `//api//users/${pubkey}//events//10019`,
   ];
   for (const path of uncacheablePaths) {
     assertEquals(isUserNutzapInfoPath(path), true, path);
@@ -2269,17 +2269,10 @@ Deno.test("kind-10019 nutzap info passes uncached without stale-if-error while v
     });
   };
 
-  const encodedSlashNutzapPath = `/api/users/${pubkey}/events%2F10019`;
-  const doubleTrailingSlashNutzapPath = `/api/users/${pubkey}/events/10019//`;
-  const encodedEventsPartialKindPath = `/api/users/${pubkey}/%65vents/1001%39`;
   const encodedRelayListPath = `/api/users/${pubkey}/events/%31%30%30%30%32`;
   const encodedVideoEnding19Path = `/api/videos%2F${"b".repeat(62)}19`;
-  const paymentBypassPaths = [
-    nutzapPath,
-    encodedSlashNutzapPath,
-    doubleTrailingSlashNutzapPath,
-    encodedEventsPartialKindPath,
-  ];
+  const encodedListUsers19Path = `/api/lists/${pubkey}/users%2F19`;
+  const paymentBypassPaths = uncacheablePaths;
 
   // Model fresh and expired (stale-if-error eligible) entries separately so both
   // cache-hit and stale-on-error branches are exercised.
@@ -2323,9 +2316,16 @@ Deno.test("kind-10019 nutzap info passes uncached without stale-if-error while v
       assertEquals(errResp.headers.get("cdn-cache-control"), "no-store", `fresh=${fresh} ${path}`);
     }
 
-    // Encoded kind-10002 and unrelated video IDs ending in "19" stay cacheable
-    // (fresh hit serves cached 200; expired entry serves stale 200 on 503).
-    for (const cacheablePath of [encodedRelayListPath, encodedVideoEnding19Path]) {
+    // Encoded kind-10002, unrelated video IDs ending in "19", and list d-tags
+    // like "users/19" stay cacheable (fresh hit serves cached 200; expired entry
+    // serves stale 200 on 503).
+    for (
+      const cacheablePath of [
+        encodedRelayListPath,
+        encodedVideoEnding19Path,
+        encodedListUsers19Path,
+      ]
+    ) {
       assertEquals(
         matchesDeployedNutzapRule(`https://api.divine.video${cacheablePath}`),
         false,
