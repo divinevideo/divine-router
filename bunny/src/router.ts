@@ -502,12 +502,7 @@ export function passthroughCacheMode(
   isWebsocketUpgrade: boolean,
   backend: BackendName | string,
 ): PassthroughCacheMode {
-  if (
-    isCandidateHost(host) ||
-    shouldBypassCache(host, path) ||
-    isUncacheablePaymentApiRoute(host, path) ||
-    isWebsocketUpgrade
-  ) {
+  if (isCandidateHost(host) || shouldBypassCache(host, path) || isWebsocketUpgrade) {
     return { kind: "Pass" };
   }
 

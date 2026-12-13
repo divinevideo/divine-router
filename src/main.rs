@@ -1033,11 +1033,7 @@ fn passthrough_cache_mode(
     is_websocket_upgrade: bool,
     backend: &str,
 ) -> PassthroughCacheMode {
-    if is_candidate_host(host)
-        || should_bypass_cache(host, path)
-        || is_uncacheable_payment_api_route(host, path)
-        || is_websocket_upgrade
-    {
+    if is_candidate_host(host) || should_bypass_cache(host, path) || is_websocket_upgrade {
         return PassthroughCacheMode::Pass;
     }
 
