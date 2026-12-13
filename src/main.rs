@@ -20,8 +20,11 @@ const SOUND_PROXY_BACKEND: &str = "sound_proxy";
 const ACTIVITYPUB_BACKEND: &str = "activitypub_gateway";
 const SHORTENER_BACKEND: &str = "link_shortener";
 const SHORTENER_BACKEND_HOST: &str = "vaguely-robust-ant.edgecompute.app";
+const NAME_SERVER_BACKEND: &str = "name_server";
+const NAME_SERVER_BACKEND_HOST: &str = "names.divine.video";
 const KV_STORE_NAME: &str = "divine-names";
 const CANONICAL_API_HOST: &str = "api.divine.video";
+const CANONICAL_LNURLP_HOST: &str = "divine.video";
 const CANONICAL_WEBFINGER_DOMAIN: &str = "divine.video";
 const STRICT_TV_POLICY_HEADER: &str = "x-divine-tv-policy";
 const STRICT_TV_POLICY: &str = "strict-v1";
@@ -471,6 +474,12 @@ fn route_request(req: Request) -> Result<Response, Error> {
         return passthrough(req, SHORTENER_BACKEND, &host);
     }
 
+    // Lightning address lookups (LUD-16) on divine.video apex:
+    // forward single-segment /.well-known/lnurlp/<name> reads to divine-name-server.
+    if is_lnurlp_route(&host, req.get_method_str(), &path) {
+        return passthrough(req, NAME_SERVER_BACKEND, &host);
+    }
+
     // ActivityPub on the divine.video / dvines.org apex:
     //  - /.well-known/webfinger -> served HERE from the username KV (proper 404s).
     //  - /ap/* and /nodeinfo     -> diverted to the divine-activity-pub worker.
@@ -533,6 +542,29 @@ fn is_short_link_route(host: &str, path: &str) -> bool {
             || path.starts_with("/l/")
             || path == "/api/links"
             || path.starts_with("/api/links/"))
+}
+
+fn is_lnurlp_path(path: &str) -> bool {
+    let Some(raw_name) = path.strip_prefix("/.well-known/lnurlp/") else {
+        return false;
+    };
+    if raw_name.is_empty() || raw_name.contains('/') {
+        return false;
+    }
+    let decoded = percent_decode_path(raw_name);
+    !decoded.is_empty()
+        && decoded != "."
+        && decoded != ".."
+        && !decoded.contains('/')
+        && !decoded.contains('\\')
+        && !decoded.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+fn is_lnurlp_route(host: &str, method: &str, path: &str) -> bool {
+    let hostname = host.split(':').next().unwrap_or(host);
+    hostname.eq_ignore_ascii_case(CANONICAL_LNURLP_HOST)
+        && matches!(method, "GET" | "HEAD")
+        && is_lnurlp_path(path)
 }
 
 #[derive(Debug, PartialEq)]
@@ -636,6 +668,7 @@ fn backend_host_for(backend: &str) -> &'static str {
         SOUND_PROXY_BACKEND => SOUND_PROXY_BACKEND_HOST,
         ACTIVITYPUB_BACKEND => ACTIVITYPUB_BACKEND_HOST,
         SHORTENER_BACKEND => SHORTENER_BACKEND_HOST,
+        NAME_SERVER_BACKEND => NAME_SERVER_BACKEND_HOST,
         _ => MAIN_BACKEND_HOST,
     }
 }
@@ -689,6 +722,39 @@ impl PassthroughHeaderTarget for Request {
     fn remove_header_by_name(&mut self, name: &'static str) {
         self.remove_header(name);
     }
+}
+
+impl PassthroughHeaderTarget for Response {
+    fn header_values(&self, name: HeaderName) -> impl Iterator<Item = &HeaderValue> {
+        self.get_header_all(name)
+    }
+
+    fn overwrite_header(&mut self, name: &'static str, value: &str) {
+        self.set_header(name, value);
+    }
+
+    fn remove_header_by_name(&mut self, name: &'static str) {
+        self.remove_header(name);
+    }
+}
+
+fn apply_name_server_response_cache_headers(
+    resp: &mut impl PassthroughHeaderTarget,
+    has_authorization: bool,
+) {
+    // Match Bunny's pass response policy so edge, CDN, and downstream caches
+    // cannot hold stale LNURL-pay discovery documents after a wallet removal
+    // or handle change.
+    resp.remove_header_by_name("surrogate-control");
+    resp.overwrite_header("cdn-cache-control", "no-store");
+    resp.overwrite_header(
+        "cache-control",
+        if has_authorization {
+            "private, no-store"
+        } else {
+            "no-store"
+        },
+    );
 }
 
 fn apply_passthrough_headers(
@@ -941,7 +1007,7 @@ fn passthrough_cache_mode(
         matches!(classify_host(host), HostType::System(ref subdomain) if subdomain == "api");
     if matches!(
         backend,
-        MOBILE_API_BACKEND | SOUND_PROXY_BACKEND | SHORTENER_BACKEND
+        MOBILE_API_BACKEND | SOUND_PROXY_BACKEND | SHORTENER_BACKEND | NAME_SERVER_BACKEND
     ) {
         return PassthroughCacheMode::Pass;
     }
@@ -1525,6 +1591,8 @@ fn passthrough(req: Request, backend: &str, original_host: &str) -> Result<Respo
         response.remove_header("surrogate-control");
         response.remove_header("surrogate-key");
         response.set_header(header::CACHE_CONTROL, "private, no-store");
+    } else if backend == NAME_SERVER_BACKEND {
+        apply_name_server_response_cache_headers(&mut response, has_authorization);
     }
     Ok(response)
 }
@@ -1916,7 +1984,141 @@ mod tests {
         assert_eq!(headers.forwarded_proto, "https");
     }
 
+    #[test]
+    fn lnurlp_routes_match_only_canonical_apex_single_segment_read_methods() {
+        for host in ["divine.video", "DIVINE.VIDEO", "divine.video:443"] {
+            for method in ["GET", "HEAD"] {
+                for path in [
+                    "/.well-known/lnurlp/alice",
+                    "/.well-known/lnurlp/Alice",
+                    "/.well-known/lnurlp/alice_123",
+                    "/.well-known/lnurlp/alice.bob",
+                    "/.well-known/lnurlp/xn--nxasmq6b",
+                ] {
+                    assert!(
+                        is_lnurlp_route(host, method, path),
+                        "{host} {method} {path}"
+                    );
+                }
+            }
+            for method in [
+                "get", "head", "Get", "OPTIONS", "POST", "PUT", "PATCH", "DELETE",
+            ] {
+                assert!(
+                    !is_lnurlp_route(host, method, "/.well-known/lnurlp/alice"),
+                    "{host} {method}"
+                );
+            }
+            for path in [
+                "/.well-known/lnurlp",
+                "/.well-known/lnurlp/",
+                "/.well-known/lnurlp/alice/extra",
+                "/.well-known/lnurlp/.",
+                "/.well-known/lnurlp/..",
+                "/.well-known/lnurlp/%2e",
+                "/.well-known/lnurlp/%2e%2e",
+                "/.well-known/lnurlp/..%2fapi%2fadmin",
+                "/.well-known/lnurlp/alice%2fbob",
+                "/.well-known/lnurlp/alice%5cbob",
+                "/.well-known/lnurlp/alice%00bob",
+                "/.well-known/lnurlp/alice%7fbob",
+                "/.well-known/nostr.json",
+                "/.well-known/webfinger",
+                "/.well-known/atproto-did",
+                "/.well-known/nodeinfo",
+                "/api/lightning/callback/alice",
+                "/api/lightning/wallet",
+            ] {
+                assert!(!is_lnurlp_route(host, "GET", path), "{host} {path}");
+            }
+        }
+        for host in [
+            "www.divine.video",
+            "dvines.org",
+            "api.divine.video",
+            "alice.divine.video",
+            "names.divine.video",
+            "divine.video.",
+            "divine.video.example.com",
+            "evil-divine.video",
+        ] {
+            assert!(
+                !is_lnurlp_route(host, "GET", "/.well-known/lnurlp/alice"),
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn lnurlp_backend_uses_name_server_origin_and_bypasses_cache_and_scraper_block() {
+        assert_eq!(backend_host_for(NAME_SERVER_BACKEND), "names.divine.video");
+        for method in ["GET", "HEAD"] {
+            assert_eq!(
+                passthrough_cache_mode(
+                    "divine.video",
+                    method,
+                    "/.well-known/lnurlp/alice",
+                    false,
+                    false,
+                    NAME_SERVER_BACKEND
+                ),
+                PassthroughCacheMode::Pass,
+            );
+            assert!(!should_block_scraper_for_host(
+                "divine.video",
+                method,
+                "/.well-known/lnurlp/alice",
+                Some("GPTBot/1.0"),
+            ));
+        }
+        let headers = passthrough_headers(NAME_SERVER_BACKEND, "divine.video", "https");
+        assert_eq!(headers.backend_host, "names.divine.video");
+        assert_eq!(headers.original_host, "divine.video");
+        assert_eq!(headers.forwarded_host, "divine.video");
+        assert_eq!(headers.forwarded_proto, "https");
+
+        let mut resp = http::Response::builder()
+            .header("cache-control", "public, max-age=60")
+            .header("cdn-cache-control", "public, max-age=60")
+            .header("surrogate-control", "max-age=60")
+            .header("access-control-allow-origin", "*")
+            .body(())
+            .unwrap();
+        apply_name_server_response_cache_headers(&mut resp, false);
+        assert_eq!(resp.headers().get("cache-control").unwrap(), "no-store");
+        assert_eq!(resp.headers().get("cdn-cache-control").unwrap(), "no-store");
+        assert!(resp.headers().get("surrogate-control").is_none());
+        assert_eq!(
+            resp.headers().get("access-control-allow-origin").unwrap(),
+            "*"
+        );
+
+        apply_name_server_response_cache_headers(&mut resp, true);
+        assert_eq!(
+            resp.headers().get("cache-control").unwrap(),
+            "private, no-store"
+        );
+        assert_eq!(resp.headers().get("cdn-cache-control").unwrap(), "no-store");
+    }
+
     impl PassthroughHeaderTarget for http::Request<()> {
+        fn header_values(&self, name: HeaderName) -> impl Iterator<Item = &HeaderValue> {
+            self.headers().get_all(name).into_iter()
+        }
+
+        fn remove_header_by_name(&mut self, name: &'static str) {
+            self.headers_mut().remove(name);
+        }
+
+        fn overwrite_header(&mut self, name: &'static str, value: &str) {
+            self.headers_mut().insert(
+                http::header::HeaderName::from_static(name),
+                http::header::HeaderValue::from_str(value).unwrap(),
+            );
+        }
+    }
+
+    impl PassthroughHeaderTarget for http::Response<()> {
         fn header_values(&self, name: HeaderName) -> impl Iterator<Item = &HeaderValue> {
             self.headers().get_all(name).into_iter()
         }
@@ -2399,6 +2601,7 @@ mod tests {
             MOBILE_API_BACKEND,
             SOUND_PROXY_BACKEND,
             ACTIVITYPUB_BACKEND,
+            NAME_SERVER_BACKEND,
         ] {
             let local_backend = format!("[local_server.backends.{backend}]");
             let setup_backend = format!("[setup.backends.{backend}]");
