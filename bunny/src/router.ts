@@ -423,6 +423,23 @@ export function isRssFeedPath(path: string): boolean {
   return path.startsWith("/feed/");
 }
 
+export function isUserNutzapInfoPath(path: string): boolean {
+  const segments = path.split("/");
+  if (segments.length !== 6) {
+    return false;
+  }
+  const [leading, api, users, pubkey, events, kind] = segments;
+  if (leading !== "" || api !== "api" || users !== "users" || !pubkey || events !== "events" || !kind) {
+    return false;
+  }
+  const decoded = decodeApiPath(kind);
+  if (!/^\+?\d+$/.test(decoded)) {
+    return false;
+  }
+  const parsed = Number(decoded);
+  return Number.isSafeInteger(parsed) && parsed === 10019;
+}
+
 export function apiCachePolicy(
   host: string,
   method: string,
@@ -432,7 +449,10 @@ export function apiCachePolicy(
 ): ApiCachePolicy {
   const classified = classifyHost(host);
   const isApiHost = classified.kind === "System" && classified.subdomain === "api";
-  const isCacheableApiPath = path.startsWith("/api/") && !path.startsWith("/api/docs");
+  const isCacheableApiPath =
+    path.startsWith("/api/") &&
+    !path.startsWith("/api/docs") &&
+    !isUserNutzapInfoPath(path);
 
   if (
     !isApiHost ||

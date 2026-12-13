@@ -232,10 +232,19 @@ function hasUnsupportedSharedCacheVary(headers: Headers): boolean {
     .some((name) => name === "*" || name === CLIENT_CLASS_HEADER || name === "user-agent");
 }
 
+function hasPrivateCacheDirective(cacheControl: string): boolean {
+  return cacheControl
+    .split(",")
+    .some((part) => part.split("=")[0].trim().toLowerCase() === "private");
+}
+
 function uncacheableResponse(response: Response, headers: Headers, cacheControl: string): Response {
   headers.set("cdn-cache-control", "no-store");
   headers.set("cache-control", cacheControl);
   headers.delete("surrogate-control");
+  headers.delete("surrogate-key");
+  headers.delete("cdn-tag");
+  headers.delete("expires");
   return new Response(response.body, {
     status: response.status,
     statusText: response.statusText,
@@ -263,10 +272,12 @@ export function applyResponseCachePolicy(
   if (cacheMode.kind === "Pass") {
     // Unconditionally prevent fronting Bunny Pull Zones and downstream caches
     // from caching pass routes, even if the origin emitted Cache-Control: public.
+    const existingCc = headers.get("cache-control") ?? "";
+    const isPrivate = Boolean(options.hasAuthorization) || hasPrivateCacheDirective(existingCc);
     return uncacheableResponse(
       response,
       headers,
-      options.hasAuthorization ? "private, no-store" : "no-store",
+      isPrivate ? "private, no-store" : "no-store",
     );
   }
 
