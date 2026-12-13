@@ -622,11 +622,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Reusing Edge Script id={script['Id']} name={script['Name']} type={actual_type}")
 
     script_id = int(script["Id"])
-    if args.mode == "standalone":
-        details = client.request("GET", f"/compute/script/{script_id}")
-        if details.get("LinkedPullZones"):
-            print("error: deploy a middleware script for cached Pull Zones, or use a direct standalone script", file=sys.stderr)
-            return 2
+    details = client.request("GET", f"/compute/script/{script_id}")
+    linked = details.get("LinkedPullZones") or []
+    if args.mode == "standalone" and linked:
+        print("error: deploy a middleware script for cached Pull Zones, or use a direct standalone script", file=sys.stderr)
+        return 2
+    if len(linked) > 1:
+        # Publishing changes every linked zone, but this command manages just one.
+        print("error: use a separate middleware script for each Pull Zone", file=sys.stderr)
+        return 2
     upsert_env_vars(client, script_id, env_vars)
     client.request("POST", f"/compute/script/{script_id}/code", {"Code": code})
     client.request("POST", f"/compute/script/{script_id}/publish", {"Note": args.note})
@@ -637,6 +641,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     pull_zone_id: Optional[int] = None
     linked = script.get("LinkedPullZones") or []
+    if len(linked) > 1:
+        print("error: multiple Pull Zones are linked after publish; pre-cache configuration is unverified", file=sys.stderr)
+        return 2
     if linked:
         pull_zone_id = int(linked[0]["Id"])
 

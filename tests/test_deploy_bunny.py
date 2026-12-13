@@ -79,6 +79,14 @@ class DeployBunnyTests(unittest.TestCase):
         self.assertEqual(self._run(client, "standalone"), 2)
         self.assertTrue(all(method == "GET" for method, _, _ in client.calls))
 
+    def test_refuses_to_publish_middleware_linked_to_multiple_pull_zones(self):
+        client = FakeClient(
+            scripts=[{"Id": 1, "Name": "x", "ScriptType": 2}],
+            linked_pull_zones=[{"Id": 7}, {"Id": 8}],
+        )
+        self.assertEqual(self._run(client, "middleware"), 2)
+        self.assertTrue(all(method == "GET" for method, _, _ in client.calls))
+
     def test_reuses_script_of_matching_type_and_reconciles_rules(self):
         client = FakeClient(scripts=[{"Id": 1, "Name": "x", "ScriptType": 2}])
         self.assertEqual(self._run(client, "middleware"), 0)
