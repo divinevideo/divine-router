@@ -17,18 +17,23 @@ _SPEC.loader.exec_module(deploy_bunny)
 
 
 class FakeClient:
-    def __init__(self, scripts=None, pull_zone=None, variables=None):
+    def __init__(self, scripts=None, pull_zone=None, variables=None, apply_pull_zone_updates=True,
+                 linked_pull_zones=None):
         self.scripts = scripts or []
         self.pull_zone = pull_zone or {"Id": 7, "Hostnames": [], "EdgeRules": []}
         self.variables = variables or []
         self.calls = []
+        self.apply_pull_zone_updates = apply_pull_zone_updates
+        self.linked_pull_zones = [{"Id": 7}] if linked_pull_zones is None else linked_pull_zones
 
     def request(self, method, path, body=None):
         self.calls.append((method, path, body))
         if method == "GET" and path == "/compute/script":
             return {"Items": self.scripts}
         if method == "GET" and path.startswith("/compute/script/"):
-            return {"Id": 1, "Name": "x", "EdgeScriptVariables": self.variables, "LinkedPullZones": [{"Id": 7}]}
+            return {"Id": 1, "Name": "x", "EdgeScriptVariables": self.variables, "LinkedPullZones": self.linked_pull_zones}
+        if method == "POST" and path == "/pullzone/7" and self.apply_pull_zone_updates:
+            self.pull_zone.update(body)
         if method == "GET" and path.startswith("/pullzone/"):
             return self.pull_zone
         return {}
@@ -63,10 +68,23 @@ class DeployBunnyTests(unittest.TestCase):
         self.assertEqual(self._run(client, "middleware"), 2)
         self.assertFalse(any(path.endswith("/code") for _, path, _ in client.calls))
 
-    def test_reuses_script_of_matching_type_and_reconciles_rules(self):
-        client = FakeClient(scripts=[{"Id": 1, "Name": "x", "ScriptType": 1}])
+    def test_standalone_deploys_without_a_pull_zone(self):
+        client = FakeClient(scripts=[{"Id": 1, "Name": "x", "ScriptType": 1}], linked_pull_zones=[])
         self.assertEqual(self._run(client, "standalone"), 0)
+        self.assertTrue(any(path.endswith("/publish") for _, path, _ in client.calls))
+        self.assertFalse(any(path.startswith("/pullzone") for _, path, _ in client.calls))
+
+    def test_refuses_to_publish_standalone_on_a_cached_pull_zone(self):
+        client = FakeClient(scripts=[{"Id": 1, "Name": "x", "ScriptType": 1}])
+        self.assertEqual(self._run(client, "standalone"), 2)
+        self.assertTrue(all(method == "GET" for method, _, _ in client.calls))
+
+    def test_reuses_script_of_matching_type_and_reconciles_rules(self):
+        client = FakeClient(scripts=[{"Id": 1, "Name": "x", "ScriptType": 2}])
+        self.assertEqual(self._run(client, "middleware"), 0)
         settings = next(body for method, path, body in client.calls if method == "POST" and path == "/pullzone/7")
+        self.assertEqual(settings["EdgeScriptExecutionPhase"], 2)
+        self.assertEqual(settings["MiddlewareScriptId"], 1)
         self.assertIs(settings["EnableWebSockets"], True)
         self.assertNotIn("EnableWebSocket", settings)
         rules = [body for method, path, body in client.calls if path.endswith("/edgerules/addOrUpdate")]
@@ -100,16 +118,9 @@ class DeployBunnyTests(unittest.TestCase):
             "*://*/api/users/*/recommendations/?*preferred_languages*",
             "*://*/api/users/*/recommendations?*seed*",
             "*://*/api/users/*/recommendations/?*seed*",
-            "pattern:^https?://[^/?]+/api/users/[^/?]+/events/%+?0*10019$",
-            "pattern:^https?://[^/?]+[^?]*/%.%.?[/%?]",
         ):
             self.assertIn(route, patterns)
-        nutzap_rule = next(
-            r for r in rules if r["Description"] == "divine-router: bypass cache for user nutzap info (kind 10019)"
-        )
-        self.assertEqual(nutzap_rule["ActionType"], 3)
-        self.assertEqual(nutzap_rule["ActionParameter1"], "0")
-        self.assertIn({"ActionType": 34}, nutzap_rule.get("ExtraActions", []))
+        self.assertNotIn("divine-router: bypass cache for user nutzap info (kind 10019)", descriptions)
         header_actions = []
         for r in rules:
             actions = [(r["ActionType"], r.get("ActionParameter1"))] + [
@@ -137,8 +148,8 @@ class DeployBunnyTests(unittest.TestCase):
         self.assertCountEqual(patterns, [deploy_bunny.user_agent_pattern(t) for t in tokens])
 
     def test_user_agent_rules_cover_router_policy(self):
-        client = FakeClient(scripts=[{"Id": 1, "Name": "x", "ScriptType": 1}])
-        self.assertEqual(self._run(client, "standalone"), 0)
+        client = FakeClient(scripts=[{"Id": 1, "Name": "x", "ScriptType": 2}])
+        self.assertEqual(self._run(client, "middleware"), 0)
         rules = [body for _, path, body in client.calls if path.endswith("/edgerules/addOrUpdate")]
         ua_rules = [
             (rule, trigger["PatternMatches"]) for rule in rules
@@ -158,69 +169,28 @@ class DeployBunnyTests(unittest.TestCase):
             "pattern:[sS][aA][mM][pP][lL][eE]%-[bB][oO][tT]/2%.",
         )
 
-    def test_nutzap_info_edge_rule_matches_canonical_and_variant_urls(self):
-        client = FakeClient(scripts=[{"Id": 1, "Name": "x", "ScriptType": 1}])
-        self.assertEqual(self._run(client, "standalone"), 0)
-        rules = [body for _, path, body in client.calls if path.endswith("/edgerules/addOrUpdate")]
-        nutzap_rule = next(
-            r for r in rules if r["Description"] == "divine-router: bypass cache for user nutzap info (kind 10019)"
-        )
-        patterns = [p for t in nutzap_rule["Triggers"] for p in t["PatternMatches"]]
-
-        def bunny_url_matches(pattern: str, url: str) -> bool:
-            # Evaluate against the full raw request URL (including query string and
-            # unnormalized dot-segments, matching Bunny Pull Zone URL trigger order).
-            if pattern.startswith("pattern:"):
-                lua = re.sub(
-                    r"%(.)",
-                    lambda m: re.escape(m.group(1)),
-                    pattern[len("pattern:"):],
+    def test_retires_legacy_nutzap_rule_only_after_pre_cache_readback(self):
+        legacy_rule = {
+            "Description": "divine-router: bypass cache for user nutzap info (kind 10019)",
+            "Guid": "legacy-nutzap-rule",
+        }
+        for applied in (True, False):
+            with self.subTest(pre_cache_update_applied=applied):
+                client = FakeClient(
+                    scripts=[{"Id": 1, "Name": "x", "ScriptType": 2}],
+                    pull_zone={"Id": 7, "Hostnames": [], "EdgeRules": [legacy_rule]},
+                    apply_pull_zone_updates=applied,
                 )
-                return re.search(lua, url) is not None
-            regex = "^" + re.escape(pattern).replace(r"\*", ".*") + "$"
-            return re.match(regex, url) is not None
-
-        pk = "a" * 64
-        video_ending_19 = ("b" * 62) + "19"
-        for url in (
-            f"https://api.divine.video/api/users/{pk}/events/10019",
-            f"https://api.divine.video/api/users/{pk}/events/10019?fresh=1",
-            f"https://api.divine.video/api/users/{pk}/events/010019",
-            f"https://api.divine.video/api/users/{pk}/events/+10019",
-            f"https://api.divine.video/api/users/{pk}/events/%2B10019",
-            f"https://api.divine.video/api/users/{pk}/events/%31%30%30%31%39",
-            f"https://api.divine.video/api/users/{pk}/events/1001%39",
-            f"https://api.divine.video/api/users/{pk}/events/1001%39?fresh=1",
-            f"https://api.divine.video/api/users/{pk}/events/100%319",
-            f"https://api.divine.video/api/users/{pk}/events/%311019",
-            f"https://api.divine.video/api/users/{pk}/events/%311019?fresh=1",
-            f"https://api.divine.video/api/users/{pk}/events/./10019",
-            f"https://api.divine.video/api/users/{pk}/events/%2e/10019",
-            f"https://api.divine.video/api/users/{pk}/events/.?fresh=1",
-            f"https://api.divine.video/api/users/{pk}/events/..?fresh=1",
-            f"https://api.divine.video/api/users/{pk}/events/%2e?fresh=1",
-            f"https://api.divine.video/api/users/{pk}/events/%2e.",
-            f"https://api.divine.video/api/foo/../users/{pk}/events/10019",
-            f"https://api.divine.video/api/foo/%2e%2e/users/{pk}/events/10019",
-        ):
-            self.assertTrue(any(bunny_url_matches(p, url) for p in patterns), f"should match {url}")
-
-        for url in (
-            f"https://api.divine.video/api/users/{pk}/events/10002",
-            f"https://api.divine.video/api/users/{pk}/events/%31%30%30%30%32",
-            f"https://api.divine.video/api/users/{pk}/events/11019",
-            f"https://api.divine.video/api/users/{pk}/events/malformed19",
-            f"https://api.divine.video/api//users/{pk}/events/10019",
-            f"https://api.divine.video/api/users/{pk}/events/10019/",
-            f"https://api.divine.video/api/videos/%2eordinary",
-            f"https://api.divine.video/api/videos/{video_ending_19}",
-            f"https://api.divine.video/api/videos%2F{video_ending_19}",
-            f"https://api.divine.video/api/lists/{pk}/users%2F19",
-            f"https://api.divine.video/api/videos/{pk}/zaps",
-            f"https://api.divine.video/api/users/{pk}/videos?cursor=foo%2F10019",
-            f"https://api.divine.video/api/videos/{pk}?next=/./foo",
-        ):
-            self.assertFalse(any(bunny_url_matches(p, url) for p in patterns), f"should not match {url}")
+                self.assertEqual(self._run(client, "middleware"), 0 if applied else 2)
+                removed = ("DELETE", "/pullzone/7/edgerules/legacy-nutzap-rule", None)
+                if applied:
+                    self.assertLess(
+                        client.calls.index(("GET", "/pullzone/7", None)),
+                        client.calls.index(removed),
+                    )
+                else:
+                    self.assertNotIn(removed, client.calls)
+                    self.assertFalse(any(path.endswith("/edgerules/addOrUpdate") for _, path, _ in client.calls))
 
 
 if __name__ == "__main__":

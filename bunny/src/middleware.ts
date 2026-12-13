@@ -1,5 +1,5 @@
 // ABOUTME: Bunny Edge Scripting Pull Zone Middleware entrypoint for divine-router.
-// ABOUTME: Runs only on cache misses (onOriginRequest / onOriginResponse) so CDN cache hits pay $0 script compute.
+// ABOUTME: Runs the payment route decision before cache lookup and uses origin hooks for other cache misses.
 
 import * as BunnySDK from "@bunny.net/edgescript-sdk";
 import { createPullZoneMiddleware } from "./handler.ts";
@@ -17,6 +17,9 @@ BunnySDK.net.http
   .servePullZone({ url: defaultOrigin })
   // @bunny.net/edgescript-sdk types the return as `Promise<Request> | Promise<Response>`
   // rather than `Promise<Request | Response>`; coerce at the SDK boundary.
+  .onClientRequest((ctx) =>
+    middleware.onClientRequest(ctx) as Promise<Request> | Promise<Response>
+  )
   .onOriginRequest((ctx) =>
     middleware.onOriginRequest(ctx) as Promise<Request> | Promise<Response>
   )

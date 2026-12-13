@@ -423,44 +423,19 @@ export function isRssFeedPath(path: string): boolean {
   return path.startsWith("/feed/");
 }
 
-function matchesNutzapKindSegment(rawKind: string): boolean {
-  // Match the exact same kind predicate as Fastly and Bunny's Pull Zone Edge Rule
-  // (Triggers 1-3 in bunny/deploy_bunny.py):
-  // 1. Exact literal 10019 with optional leading '+' and leading '0's.
-  if (/^\+?0*10019$/.test(rawKind)) {
-    return true;
-  }
-  // 2. Percent-encoded 10019 spellings restricted to [+019%23bB] with at least
-  //    one '%' and ending in 19 / 1%39 / %319 / %31%39.
-  if (!/^[+019%23bB]+$/.test(rawKind)) {
-    return false;
-  }
-  if (rawKind.endsWith("1%39") || rawKind.endsWith("%319") || rawKind.endsWith("%31%39")) {
-    return true;
-  }
-  return rawKind.endsWith("19") && /%[23][019bB]/.test(rawKind.slice(0, -2));
-}
-
 export function isUserNutzapInfoPath(path: string): boolean {
-  const pathname = path.split("?", 1)[0];
-  if (!pathname.startsWith("/")) {
+  const rawKind = /^\/api\/users\/[^/]+\/events\/([^/]+)$/.exec(path)?.[1];
+  if (!rawKind) {
     return false;
   }
-  const segments = pathname.slice(1).split("/");
-  if (segments.length !== 5) {
-    return false;
-  }
-  const [api, users, pubkey, events, rawKind] = segments;
-  if (api !== "api" || users !== "users" || !pubkey || events !== "events" || !rawKind) {
-    return false;
-  }
-  return matchesNutzapKindSegment(rawKind);
+  return /^\+?0*10019$/.test(decodeApiPath(rawKind));
 }
 
 export function isUncacheablePaymentApiRoute(host: string, path: string): boolean {
+  if (!isUserNutzapInfoPath(path)) return false;
   const classified = classifyHost(host);
   const isApiHost = classified.kind === "System" && classified.subdomain === "api";
-  return (isCandidateHost(host) || isApiHost) && isUserNutzapInfoPath(path);
+  return isApiHost || isCandidateHost(host);
 }
 
 export function apiCachePolicy(

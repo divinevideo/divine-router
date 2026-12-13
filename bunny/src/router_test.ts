@@ -2163,7 +2163,6 @@ Deno.test("kind-10019 nutzap info passes uncached without stale-if-error while v
     `/api/users/${pubkey}/events/%31%30%30%31%39`,
     `/api/users/${pubkey}/events/1001%39`,
     `/api/users/${pubkey}/events/100%319`,
-    `/api/users/${pubkey}/events/%311019`,
   ];
   for (const path of uncacheablePaths) {
     assertEquals(isUserNutzapInfoPath(path), true, path);
@@ -2186,6 +2185,22 @@ Deno.test("kind-10019 nutzap info passes uncached without stale-if-error while v
       assertEquals(mode, { kind: "Pass" }, `${host} ${path}`);
       assertEquals(staleIfErrorOverrideSecs(mode), null, `${host} ${path}`);
     }
+  }
+
+  // Match the segment boundaries of Funnelcake's Axum route.
+  for (const path of [
+    `//api/users/${pubkey}/events/10019`,
+    `/api//users/${pubkey}/events/10019`,
+    `/api/users//${pubkey}/events/10019`,
+    `/api/users/${pubkey}/events//10019`,
+    `/api/users/${pubkey}/events/10019/`,
+    `/api/users/${pubkey}/events/10019%2f`,
+    `/api/users/${pubkey}/%65vents/10019`,
+    `/api/users/${pubkey}/events%2F10019`,
+    `/api/users/${pubkey}/events/11019`,
+    `/api/users/${pubkey}/events/malformed19`,
+  ]) {
+    assertEquals(isUserNutzapInfoPath(path), false, path);
   }
 
   // Standalone & middleware both strip cache headers and preserve private on 403/auth.
@@ -2239,133 +2254,6 @@ Deno.test("kind-10019 nutzap info passes uncached without stale-if-error while v
   assertEquals(mwPrivateResp.headers.get("cdn-cache-control"), "no-store");
   assertEquals(mwPrivateResp.headers.get("surrogate-control"), null);
   assertEquals(mwPrivateResp.headers.get("cdn-tag"), null);
-
-  // Simulate a Pull Zone with a pre-populated stale cache entry and an origin 503,
-  // evaluating the ACTUAL kind-10019 Edge Rule patterns from ../deploy_bunny.py
-  // against the full raw request URL (including query string and unnormalized
-  // dot-segments) before constructing `Request`.
-  const deployPy = Deno.readTextFileSync(new URL("../deploy_bunny.py", import.meta.url));
-  const nutzapRuleBlock = deployPy.match(
-    /"Description":\s*"divine-router: bypass cache for user nutzap info \(kind 10019\)"[\s\S]*?\n\s{8}\},/,
-  )?.[0];
-  assert(nutzapRuleBlock, "expected kind-10019 Edge Rule in bunny/deploy_bunny.py");
-  const deployedNutzapPatterns = Array.from(
-    nutzapRuleBlock.matchAll(/"((?:\*:\/\/|pattern:)[^"]+)"/g),
-    (m) => m[1],
-  );
-  assert(deployedNutzapPatterns.length > 0);
-  const matchesDeployedNutzapRule = (rawUrl: string): boolean => {
-    return deployedNutzapPatterns.some((pattern) => {
-      if (pattern.startsWith("pattern:")) {
-        const regexStr = pattern
-          .slice("pattern:".length)
-          .replace(/%(.)/g, (_, ch: string) => ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
-        return new RegExp(regexStr).test(rawUrl);
-      }
-      const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replaceAll("*", ".*");
-      return new RegExp(`^${escaped}$`).test(rawUrl);
-    });
-  };
-
-  const literalRelayListPath = `/api/users/${pubkey}/events/10002`;
-  const encodedRelayListPath = `/api/users/${pubkey}/events/%31%30%30%30%32`;
-  const otherKind11019Path = `/api/users/${pubkey}/events/11019`;
-  const malformedKind19Path = `/api/users/${pubkey}/events/malformed19`;
-  const repeatedSlashNutzapPath = `/api//users/${pubkey}/events/10019`;
-  const encodedDotPrefixedVideoPath = `/api/videos/%2eordinary`;
-  const encodedVideoEnding19Path = `/api/videos%2F${"b".repeat(62)}19`;
-  const encodedListUsers19Path = `/api/lists/${pubkey}/users%2F19`;
-  const videoZapsPath = `/api/videos/${pubkey}/zaps`;
-  const paymentBypassPaths = [
-    ...uncacheablePaths,
-    `/api/users/${pubkey}/events/10019?fresh=1`,
-    `/api/users/${pubkey}/events/1001%39?fresh=1`,
-    `/api/users/${pubkey}/events/%311019?fresh=1`,
-    `/api/users/${pubkey}/events/./10019`,
-    `/api/users/${pubkey}/events/%2e/10019`,
-    `/api/foo/../users/${pubkey}/events/10019`,
-    `/api/foo/%2e%2e/users/${pubkey}/events/10019`,
-  ];
-
-  // Model fresh and expired (stale-if-error eligible) entries separately and
-  // evaluate the Pull Zone rule against the RAW URL before `new Request()`
-  // normalizes dot-segments, while checking populated cache entries under both
-  // the raw URL and Deno's parsed `req.url`.
-  type CacheEntry = { response: Response; fresh: boolean };
-  const populatedCache = new Map<string, CacheEntry>();
-  const simulatePullZone = async (
-    rawUrl: string,
-    headers: HeadersInit,
-    originResponder: () => Response,
-  ): Promise<Response> => {
-    const bypassRuleMatched = matchesDeployedNutzapRule(rawUrl);
-    const req = new Request(rawUrl, { headers });
-    const entry = populatedCache.get(rawUrl) ?? populatedCache.get(req.url);
-    if (!bypassRuleMatched && entry?.fresh) {
-      return entry.response.clone();
-    }
-    const originReq = await mw.onOriginRequest({ request: req });
-    if (originReq instanceof Response) {
-      return originReq;
-    }
-    const originResp = originResponder();
-    if (!bypassRuleMatched && originResp.status >= 500 && entry) {
-      return entry.response.clone();
-    }
-    return await mw.onOriginResponse({ request: originReq, response: originResp });
-  };
-
-  for (const fresh of [true, false]) {
-    populatedCache.clear();
-    for (const path of paymentBypassPaths) {
-      const rawUrl = `https://api.divine.video${path}`;
-      const parsedUrl = new URL(rawUrl).toString();
-      const staleEntry = {
-        response: new Response('{"kind":10019,"stale":true}', { status: 200 }),
-        fresh,
-      };
-      populatedCache.set(rawUrl, staleEntry);
-      populatedCache.set(parsedUrl, staleEntry);
-      const errResp = await simulatePullZone(
-        rawUrl,
-        { host: "api.divine.video" },
-        () => new Response('{"error":"upstream"}', { status: 503 }),
-      );
-      assertEquals(errResp.status, 503, `fresh=${fresh} ${path}`);
-      assertEquals(errResp.headers.get("cache-control"), "no-store", `fresh=${fresh} ${path}`);
-      assertEquals(errResp.headers.get("cdn-cache-control"), "no-store", `fresh=${fresh} ${path}`);
-    }
-
-    // Literal and encoded kind-10002, same-route non-10019 kinds (11019, malformed19),
-    // Axum-404 repeated-slash paths, unrelated video/list paths ending in 19, and
-    // video zaps stay cacheable (fresh hit serves cached 200; expired serves stale 200 on 503).
-    for (
-      const cacheablePath of [
-        literalRelayListPath,
-        encodedRelayListPath,
-        otherKind11019Path,
-        malformedKind19Path,
-        repeatedSlashNutzapPath,
-        encodedDotPrefixedVideoPath,
-        encodedVideoEnding19Path,
-        encodedListUsers19Path,
-        videoZapsPath,
-      ]
-    ) {
-      const rawUrl = `https://api.divine.video${cacheablePath}`;
-      assertEquals(matchesDeployedNutzapRule(rawUrl), false, cacheablePath);
-      populatedCache.set(rawUrl, {
-        response: new Response('{"cached":true}', { status: 200 }),
-        fresh,
-      });
-      const cachedResp = await simulatePullZone(
-        rawUrl,
-        { host: "api.divine.video" },
-        () => new Response('{"error":"upstream"}', { status: 503 }),
-      );
-      assertEquals(cachedResp.status, 200, `fresh=${fresh} ${cacheablePath}`);
-    }
-  }
 
   // Candidate API host also enforces no-store on kind-10019 responses.
   const candidateResp = await standalone(
@@ -2440,4 +2328,104 @@ Deno.test("kind-10019 nutzap info passes uncached without stale-if-error while v
     kind: "Passthrough",
     backend: MAIN_BACKEND,
   });
+});
+
+Deno.test("Bunny client hook bypasses fresh and stale cache entries only for nutzap payment reads", async () => {
+  const pubkey = "a".repeat(64);
+  const events = `/api/users/${pubkey}/events`;
+  const host = "https://api.divine.video";
+  const videoEnding19 = `${"b".repeat(62)}19`;
+  const upstreamPaths: string[] = [];
+  const originFailure = () => new Response("upstream unavailable", {
+    status: 503,
+    headers: { "cache-control": "public, max-age=60", "cdn-tag": "fixture", expires: "fixture" },
+  });
+  const middleware = createPullZoneMiddleware({
+    fetcher: (input) => {
+      const url = new URL(String(input));
+      assertEquals(url.origin, "https://relay.divine.video");
+      upstreamPaths.push(url.pathname + url.search);
+      return Promise.resolve(originFailure());
+    },
+  });
+
+  // The cache key is the incoming URL, while the hook receives a parsed Request.
+  for (const fresh of [true, false]) {
+    const simulatePullZone = async (rawUrl: string, cacheKey = rawUrl): Promise<Response> => {
+      const populatedCache = new Map([[cacheKey, new Response("cached")]]);
+      const request = new Request(rawUrl);
+      const beforeCache = await middleware.onClientRequest({ request });
+      if (beforeCache instanceof Response) return beforeCache;
+      assert(beforeCache === request);
+      const entry = populatedCache.get(rawUrl) ?? populatedCache.get(request.url);
+      if (fresh && entry) return entry;
+      const origin = originFailure();
+      return origin.status >= 500 && entry ? entry : origin;
+    };
+
+    for (const [path, expectedUpstream] of [
+      [`${events}/10019`, `${events}/10019`],
+      [`${events}/010019`, `${events}/010019`],
+      [`${events}/+10019`, `${events}/+10019`],
+      [`${events}/%2b0%3010%301%39`, `${events}/%2b0%3010%301%39`],
+      [`${events}/%31%30%30%31%39`, `${events}/%31%30%30%31%39`],
+      [`${events}/./10019`, `${events}/10019`],
+      [`${events}/%2e/10019`, `${events}/10019`],
+      [`${events}/%2E/10019?fresh=1`, `${events}/10019?fresh=1`],
+      [
+        `/api/unused/.%2e/users/${pubkey}/events/%31%30%30%31%39?fresh=1`,
+        `${events}/%31%30%30%31%39?fresh=1`,
+      ],
+    ]) {
+      const rawUrl = host + path;
+      for (const cacheKey of new Set([rawUrl, new Request(rawUrl).url])) {
+        const response = await simulatePullZone(rawUrl, cacheKey);
+        assertEquals(response.status, 503, `fresh=${fresh} raw=${rawUrl} key=${cacheKey}`);
+        assertEquals(response.headers.get("cache-control"), "no-store");
+        assertEquals(response.headers.get("cdn-cache-control"), "no-store");
+        assertEquals(response.headers.get("cdn-tag"), null);
+        assertEquals(response.headers.get("expires"), null);
+        assertEquals(upstreamPaths.pop(), expectedUpstream);
+        assertEquals(upstreamPaths, []);
+      }
+    }
+
+    for (const path of [
+      `${events}/10002`,
+      `${events}/%31%30%30%30%32`,
+      `${events}/11019`,
+      `${events}/%311019`,
+      `${events}/%311019?fresh=1`,
+      `${events}/malformed19`,
+      `${events}/.?fresh=1`,
+      `${events}/..?fresh=1`,
+      `${events}//10019`,
+      "/api/videos/%2eordinary",
+      `/api/videos/${videoEnding19}`,
+      `/api/videos%2F${videoEnding19}`,
+      `/api/lists/${pubkey}/users%2F19`,
+      `/api/videos/${pubkey}/zaps`,
+      `/api/videos/${pubkey}/zaps?next=${events}/10019`,
+      `/api/videos/${pubkey}/zaps?next=/./`,
+    ]) {
+      const response = await simulatePullZone(host + path);
+      assertEquals(await response.text(), "cached", `fresh=${fresh} ${path}`);
+      assertEquals(upstreamPaths, []);
+    }
+  }
+
+  const unavailable = createPullZoneMiddleware({
+    fetcher: () => Promise.reject(new Error("origin connection failed")),
+  });
+  const response = await unavailable.onClientRequest({
+    request: new Request(`https://relay.divine.video${events}/10019`, {
+      method: "HEAD",
+      headers: { host: "api.divine.video", authorization: "Nostr fixture" },
+    }),
+  });
+  assert(response instanceof Response);
+  assertEquals(response.status, 503);
+  assertEquals(response.body, null);
+  assertEquals(response.headers.get("cache-control"), "private, no-store");
+  assertEquals(response.headers.get("cdn-cache-control"), "no-store");
 });
