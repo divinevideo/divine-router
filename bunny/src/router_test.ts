@@ -2270,63 +2270,80 @@ Deno.test("kind-10019 nutzap info passes uncached without stale-if-error while v
   };
 
   const encodedSlashNutzapPath = `/api/users/${pubkey}/events%2F10019`;
+  const doubleTrailingSlashNutzapPath = `/api/users/${pubkey}/events/10019//`;
+  const encodedEventsPartialKindPath = `/api/users/${pubkey}/%65vents/1001%39`;
   const encodedRelayListPath = `/api/users/${pubkey}/events/%31%30%30%30%32`;
-  const populatedCache = new Map<string, Response>([
-    [
-      `https://api.divine.video${nutzapPath}`,
-      new Response('{"kind":10019,"stale":true}', { status: 200 }),
-    ],
-    [
-      `https://api.divine.video${encodedSlashNutzapPath}`,
-      new Response('{"kind":10019,"stale":true}', { status: 200 }),
-    ],
-    [
-      `https://api.divine.video${encodedRelayListPath}`,
-      new Response('{"kind":10002,"cached":true}', { status: 200 }),
-    ],
-  ]);
+  const encodedVideoEnding19Path = `/api/videos%2F${"b".repeat(62)}19`;
+  const paymentBypassPaths = [
+    nutzapPath,
+    encodedSlashNutzapPath,
+    doubleTrailingSlashNutzapPath,
+    encodedEventsPartialKindPath,
+  ];
+
+  // Model fresh and expired (stale-if-error eligible) entries separately so both
+  // cache-hit and stale-on-error branches are exercised.
+  type CacheEntry = { response: Response; fresh: boolean };
+  const populatedCache = new Map<string, CacheEntry>();
   const simulatePullZone = async (
     req: Request,
     originResponder: () => Response,
   ): Promise<Response> => {
     const bypassRuleMatched = matchesDeployedNutzapRule(req.url);
-    const cached = populatedCache.get(req.url);
-    if (!bypassRuleMatched && cached) {
-      return cached.clone();
+    const entry = populatedCache.get(req.url);
+    if (!bypassRuleMatched && entry?.fresh) {
+      return entry.response.clone();
     }
     const originReq = await mw.onOriginRequest({ request: req });
     if (originReq instanceof Response) {
       return originReq;
     }
     const originResp = originResponder();
-    if (!bypassRuleMatched && originResp.status >= 500 && cached) {
-      return cached.clone();
+    if (!bypassRuleMatched && originResp.status >= 500 && entry) {
+      return entry.response.clone();
     }
     return await mw.onOriginResponse({ request: originReq, response: originResp });
   };
-  for (const path of [nutzapPath, encodedSlashNutzapPath]) {
-    const errResp = await simulatePullZone(
-      new Request(`https://api.divine.video${path}`, {
-        headers: { host: "api.divine.video" },
-      }),
-      () => new Response('{"error":"upstream"}', { status: 503 }),
-    );
-    assertEquals(errResp.status, 503, path);
-    assertEquals(errResp.headers.get("cache-control"), "no-store", path);
-    assertEquals(errResp.headers.get("cdn-cache-control"), "no-store", path);
+
+  for (const fresh of [true, false]) {
+    populatedCache.clear();
+    for (const path of paymentBypassPaths) {
+      populatedCache.set(`https://api.divine.video${path}`, {
+        response: new Response('{"kind":10019,"stale":true}', { status: 200 }),
+        fresh,
+      });
+      const errResp = await simulatePullZone(
+        new Request(`https://api.divine.video${path}`, {
+          headers: { host: "api.divine.video" },
+        }),
+        () => new Response('{"error":"upstream"}', { status: 503 }),
+      );
+      assertEquals(errResp.status, 503, `fresh=${fresh} ${path}`);
+      assertEquals(errResp.headers.get("cache-control"), "no-store", `fresh=${fresh} ${path}`);
+      assertEquals(errResp.headers.get("cdn-cache-control"), "no-store", `fresh=${fresh} ${path}`);
+    }
+
+    // Encoded kind-10002 and unrelated video IDs ending in "19" stay cacheable
+    // (fresh hit serves cached 200; expired entry serves stale 200 on 503).
+    for (const cacheablePath of [encodedRelayListPath, encodedVideoEnding19Path]) {
+      assertEquals(
+        matchesDeployedNutzapRule(`https://api.divine.video${cacheablePath}`),
+        false,
+        cacheablePath,
+      );
+      populatedCache.set(`https://api.divine.video${cacheablePath}`, {
+        response: new Response('{"cached":true}', { status: 200 }),
+        fresh,
+      });
+      const cachedResp = await simulatePullZone(
+        new Request(`https://api.divine.video${cacheablePath}`, {
+          headers: { host: "api.divine.video" },
+        }),
+        () => new Response('{"error":"upstream"}', { status: 503 }),
+      );
+      assertEquals(cachedResp.status, 200, `fresh=${fresh} ${cacheablePath}`);
+    }
   }
-  // Encoded kind-10002 stays cacheable (does NOT match the 10019 bypass rule).
-  assertEquals(
-    matchesDeployedNutzapRule(`https://api.divine.video${encodedRelayListPath}`),
-    false,
-  );
-  const cachedRelayListResp = await simulatePullZone(
-    new Request(`https://api.divine.video${encodedRelayListPath}`, {
-      headers: { host: "api.divine.video" },
-    }),
-    () => new Response('{"error":"upstream"}', { status: 503 }),
-  );
-  assertEquals(cachedRelayListResp.status, 200);
 
   // Candidate API host also enforces no-store on kind-10019 responses.
   const candidateResp = await standalone(

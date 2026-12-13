@@ -97,10 +97,6 @@ class DeployBunnyTests(unittest.TestCase):
             "*://*/api/users/*/recommendations?*seed*",
             "*://*/api/users/*/recommendations/?*seed*",
             "*://*/api/users/*/events/10019",
-            "*://*/api/users/*/events/*10019",
-            "*://*/api/users/*/events/*%31%30%30%31%39",
-            "*://*/api/users/*/events%2F*10019",
-            "*://*/api/users/*/events%2f*10019",
         ):
             self.assertIn(route, patterns)
         nutzap_rule = next(
@@ -177,18 +173,23 @@ class DeployBunnyTests(unittest.TestCase):
             return re.match(regex, url_without_query) is not None
 
         pk = "a" * 64
+        video_ending_19 = ("b" * 62) + "19"
         for url in (
             f"https://api.divine.video/api/users/{pk}/events/10019",
             f"https://api.divine.video/api/users/{pk}/events/10019?fresh=1",
+            f"https://api.divine.video/api/users/{pk}/events/10019//",
             f"https://api.divine.video/api/users/{pk}/events/010019",
             f"https://api.divine.video/api/users/{pk}/events/+10019",
             f"https://api.divine.video/api/users/{pk}/events/%2B10019",
             f"https://api.divine.video/api/users/{pk}/events/%31%30%30%31%39",
             f"https://api.divine.video/api/users/{pk}/events/1001%39",
+            f"https://api.divine.video/api/users/{pk}/events/100%319",
             f"https://api.divine.video/api/users/{pk}/events%2F10019",
             f"https://api.divine.video/api/users/{pk}/events%2f%31%30%30%31%39",
-            f"https://api.divine.video//api//users/{pk}//events//10019/",
+            f"https://api.divine.video/api/users/{pk}/%65vents/1001%39",
+            f"https://api.divine.video//api//users/{pk}//events//10019//",
             f"https://api.divine.video/%61pi/users/{pk}/events/10019",
+            f"https://api.divine.video/%61pi/%75sers/{pk}/%65vents/1001%39",
             f"https://api.divine.video/api/%75sers/{pk}/events/10019",
             f"https://api.divine.video/api/users/{pk}/%65vents/10019",
             f"https://api.divine.video/api/users/{pk}/foo/../events/10019",
@@ -200,6 +201,8 @@ class DeployBunnyTests(unittest.TestCase):
             f"https://api.divine.video/api/users/{pk}/events/%31%30%30%30%32",
             f"https://api.divine.video/api/users/{pk}/events%2F10002",
             f"https://api.divine.video/api/users/{pk}/%65vents/10002",
+            f"https://api.divine.video/api/videos/{video_ending_19}",
+            f"https://api.divine.video/api/videos%2F{video_ending_19}",
             f"https://api.divine.video/api/videos/{pk}/zaps",
             f"https://api.divine.video/api/users/{pk}/videos?cursor=foo%2F10019",
         ):

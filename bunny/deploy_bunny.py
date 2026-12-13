@@ -556,43 +556,54 @@ def configure_api_pull_zone(
                     "PatternMatchingType": 0,  # MatchAny
                     "PatternMatches": [
                         "*://*/api/users/*/events/10019",
-                        "*://*/api/users/*/events/*10019",
-                        "*://*/api/users/*/events/*%31%30%30%31%39",
-                        "*://*/api/users/*/events%2F*10019",
-                        "*://*/api/users/*/events%2f*10019",
+                        "pattern:/+api/+users/+[^/]+/+events/+[^/]*19/*$",
+                        "pattern:/+api/+users/+[^/]+/+events/+[^/]*1%%39/*$",
+                        "pattern:/+api/+users/+[^/]+/+events/+[^/]*%%319/*$",
+                        "pattern:/+api/+users/+[^/]+/+events/+[^/]*%%31%%39/*$",
                     ],
                 },
                 {
                     "Type": 0,  # Url
                     "PatternMatchingType": 0,  # MatchAny
                     "PatternMatches": [
-                        "pattern:/+api/+users/+[^/]+/+events/+%+?0*10019/?$",
-                        "pattern:/+api/+users/+[^/]+/+events/+[^/]*19/?$",
-                        "pattern:/+api/+users/+[^/]+/+events/+[^/]*1%%39/?$",
-                        "pattern:/+api/+users/+[^/]+/+events/+[^/]*%%319/?$",
-                        "pattern:/+api/+users/+[^/]+/+events/+[^/]*%%31%%39/?$",
+                        "pattern:/+api/+users/+[^/]+/+events%%2[fF][^/]*19/*$",
+                        "pattern:/+api/+users/+[^/]+/+events%%2[fF][^/]*1%%39/*$",
+                        "pattern:/+api/+users/+[^/]+/+events%%2[fF][^/]*%%319/*$",
+                        "pattern:/+api/+users/+[^/]+/+events%%2[fF][^/]*%%31%%39/*$",
+                        "pattern:/+api/+users/+[^/]+/+[^/]*%%[^/]*%%2[fF][^/]*19/*$",
                     ],
                 },
                 {
                     "Type": 0,  # Url
                     "PatternMatchingType": 0,  # MatchAny
                     "PatternMatches": [
-                        "pattern:/+[^/]*%%[^/]*/+[^/]+/+[^/]+/+[^/]+/+[^/]*19/?$",
-                        "pattern:/+[^/]*%%[^/]*/+[^/]+/+[^/]+/+[^/]+/+[^/]*%%31%%39/?$",
-                        "pattern:/+api/+[^/]*%%[^/]*/+[^/]+/+[^/]+/+[^/]*19/?$",
-                        "pattern:/+api/+[^/]*%%[^/]*/+[^/]+/+[^/]+/+[^/]*%%31%%39/?$",
-                        "pattern:/+api/+users/+[^/]+/+[^/]*%%[^/]*/+[^/]*19/?$",
+                        "pattern:/+api/+users/+[^/]+/+[^/]*%%[^/]*/+[^/]*19/*$",
+                        "pattern:/+api/+users/+[^/]+/+[^/]*%%[^/]*/+[^/]*1%%39/*$",
+                        "pattern:/+api/+users/+[^/]+/+[^/]*%%[^/]*/+[^/]*%%319/*$",
+                        "pattern:/+api/+users/+[^/]+/+[^/]*%%[^/]*/+[^/]*%%31%%39/*$",
+                        "pattern:/+api/+users/+[^/]+/+[^/]*%%[^/]*%%2[fF][^/]*%%31%%39/*$",
                     ],
                 },
                 {
                     "Type": 0,  # Url
                     "PatternMatchingType": 0,  # MatchAny
                     "PatternMatches": [
-                        "pattern:/+api/+users/+[^/]+/+[^/]*%%[^/]*/+[^/]*%%31%%39/?$",
-                        "pattern:%%2[fF].*19/?$",
-                        "pattern:%%2[fF].*1%%39/?$",
-                        "pattern:%%2[fF].*%%319/?$",
-                        "pattern:%%2[fF].*%%31%%39/?$",
+                        "pattern:/+[^/]*%%[^/]*/+[^/]+/+[^/]+/+[^/]+/+[^/]*19/*$",
+                        "pattern:/+[^/]*%%[^/]*/+[^/]+/+[^/]+/+[^/]+/+[^/]*1%%39/*$",
+                        "pattern:/+[^/]*%%[^/]*/+[^/]+/+[^/]+/+[^/]+/+[^/]*%%319/*$",
+                        "pattern:/+[^/]*%%[^/]*/+[^/]+/+[^/]+/+[^/]+/+[^/]*%%31%%39/*$",
+                        "pattern:/+api/+[^/]*%%[^/]*/+[^/]+/+[^/]+/+[^/]*19/*$",
+                    ],
+                },
+                {
+                    "Type": 0,  # Url
+                    "PatternMatchingType": 0,  # MatchAny
+                    "PatternMatches": [
+                        "pattern:/+api/+[^/]*%%[^/]*/+[^/]+/+[^/]+/+[^/]*1%%39/*$",
+                        "pattern:/+api/+[^/]*%%[^/]*/+[^/]+/+[^/]+/+[^/]*%%319/*$",
+                        "pattern:/+api/+[^/]*%%[^/]*/+[^/]+/+[^/]+/+[^/]*%%31%%39/*$",
+                        "pattern:users.*%%2[fF].*19/*$",
+                        "pattern:users.*%%2[fF].*%%31%%39/*$",
                     ],
                 },
             ],
