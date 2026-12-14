@@ -185,7 +185,7 @@ class DeployBunnyTests(unittest.TestCase):
             if trigger.get("Parameter1") == "User-Agent"
         ]
         self.assert_router_patterns(
-            ("BLOCKED_SCRAPER_USER_AGENTS", "ASSISTANT_GUIDE_ONLY_USER_AGENTS"),
+            ("BLOCKED_SCRAPER_USER_AGENTS", "BLOCKED_SCRAPER_SUBSTRINGS", "ASSISTANT_GUIDE_ONLY_USER_AGENTS"),
             [p for rule, patterns in ua_rules if rule["ActionType"] == 3 for p in patterns],
         )
         self.assert_router_patterns(

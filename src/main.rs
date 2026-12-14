@@ -189,7 +189,13 @@ fn user_agent_matches_any_token(user_agent: &str, tokens: &[&str]) -> bool {
 }
 
 fn is_blocked_scraper_user_agent(user_agent: &str) -> bool {
-    user_agent_matches_any_token(user_agent, BLOCKED_SCRAPER_USER_AGENTS)
+    // Match Reflectionbot inside product strings without widening the other token rules.
+    const REFLECTIONBOT: &[u8] = b"reflectionbot";
+    user_agent
+        .as_bytes()
+        .windows(REFLECTIONBOT.len())
+        .any(|part| part.eq_ignore_ascii_case(REFLECTIONBOT))
+        || user_agent_matches_any_token(user_agent, BLOCKED_SCRAPER_USER_AGENTS)
 }
 
 fn is_assistant_guide_only_user_agent(user_agent: &str) -> bool {
@@ -1361,17 +1367,72 @@ fn strict_tv_uses_caller_context(path: &str, url: &Url, has_pubkey: bool) -> boo
     // Funnelcake does not share recommendations with request-specific ranking
     // inputs. Pass these before lookup so private responses do not serialize
     // waiters behind repeated uncacheable fills.
-    let full = normalized_api_path_segments(path);
-    let raw = raw_split_api_path_segments(path);
-    let is_recommendations =
-        is_user_recommendations_segments(&full) || is_user_recommendations_segments(&raw);
-    is_recommendations
-        && url.query_pairs().any(|(name, _)| {
-            matches!(
-                name.as_ref(),
-                "followed_hashtags" | "preferred_languages" | "seed"
-            )
-        })
+    (is_user_recommendations_segments(&normalized_api_path_segments(path))
+        || is_user_recommendations_segments(&raw_split_api_path_segments(path)))
+        && has_ranking_inputs(url)
+}
+
+fn has_ranking_inputs(url: &Url) -> bool {
+    url.query_pairs().any(|(name, _)| {
+        matches!(
+            name.as_ref(),
+            "followed_hashtags" | "preferred_languages" | "seed"
+        )
+    })
+}
+
+/// Use the same URL for cache lookup and the origin so a shared response
+/// cannot reflect another visitor's tracking fields. Keep all other fields
+/// byte-for-byte, including repeated keys, bare flags and opaque cursors.
+fn strip_cache_tracking(url: &mut Url, host: &str, backend: &str) {
+    const TRACKING: &[&str] = &[
+        "utm_source",
+        "utm_medium",
+        "utm_campaign",
+        "utm_term",
+        "utm_content",
+        "fbclid",
+        "gclid",
+    ];
+    let Some(query) = url.query() else { return };
+    let hostname = host.split(':').next().unwrap_or(host);
+    // The www and account-portability redirects preserve the incoming query.
+    let web = backend == MAIN_BACKEND
+        && is_owned_apex_domain(hostname)
+        && !matches!(url.path(), "/account-portability" | "/account-portability/");
+    let api = backend == FUNNELCAKE_API_BACKEND && url.path().starts_with("/api/");
+    if !web && !api {
+        return;
+    }
+
+    let is_tracking = |field: &str| {
+        let name = field.split_once('=').map_or(field, |(name, _)| name);
+        let decoded = name.contains('%').then(|| percent_decode_path(name));
+        let name = decoded.as_deref().unwrap_or(name);
+        TRACKING.iter().any(|key| name.eq_ignore_ascii_case(key))
+    };
+    if query.split('&').any(is_tracking) {
+        // Only anonymous strict user recommendations use public ranking.
+        // Other recommendation routes can be personalized or session-specific.
+        if api {
+            let segments = normalized_api_path_segments(url.path());
+            if segments
+                .iter()
+                .any(|s| s == "recommendations" || s.ends_with("-recommendations"))
+                && (!is_user_recommendations_segments(&segments)
+                    || tv_request(url.path(), url) != Some(TvRequest::Strict)
+                    || has_ranking_inputs(url))
+            {
+                return;
+            }
+        }
+        let clean = query
+            .split('&')
+            .filter(|field| !is_tracking(field))
+            .collect::<Vec<_>>()
+            .join("&");
+        url.set_query((!clean.is_empty()).then_some(&clean));
+    }
 }
 
 fn strict_tv_cache_key(public_host: &str, url: &Url) -> [u8; 32] {
@@ -1615,6 +1676,15 @@ fn passthrough(req: Request, backend: &str, original_host: &str) -> Result<Respo
             backend,
         )
     };
+
+    if matches!(cache_mode, PassthroughCacheMode::Cacheable { .. })
+        && req.get_method_str() == "GET"
+        && !has_authorization
+        && !req.contains_header("x-pubkey")
+        && req.get_url().query().is_some()
+    {
+        strip_cache_tracking(&mut req.get_url_mut(), original_host, backend);
+    }
 
     if strict_tv {
         req.remove_header(STRICT_TV_POLICY_HEADER);
@@ -3609,6 +3679,101 @@ mod tests {
     }
 
     #[test]
+    fn public_cache_urls_drop_only_tracking_params_before_both_key_builders() {
+        let tracking =
+            "utm_source=x&UTM_medium=y&utm_campaign&utm_term=&utm_content=a&fbclid=1&gclid=2";
+        let params = "q=a%20b+c%2F%26utm_source%3Dx&tag=a&tag=b&view=tv&limit=5&cursor=+%3D&flag&empty=&moderation_profile=strict&utm_other=1&myfbclid=1&gclid_extra=2&raw=%FF";
+        for (host, backend, path) in [
+            (CANONICAL_API_HOST, FUNNELCAKE_API_BACKEND, "/api/videos"),
+            ("divine.video", MAIN_BACKEND, "/discovery"),
+            ("dvines.org", MAIN_BACKEND, "/"),
+        ] {
+            let base = format!("https://{host}{path}");
+            for (query, expected) in [
+                (tracking.to_string(), ""),
+                (format!("{tracking}&{params}&utm_source=again"), params),
+                ("a=1&%75tm_source=test&b=2".to_string(), "a=1&b=2"),
+                (params.to_string(), params),
+            ] {
+                let mut url = Url::parse(&format!("{base}?{query}")).unwrap();
+                let mut clean = Url::parse(&base).unwrap();
+                clean.set_query((!expected.is_empty()).then_some(expected));
+                strip_cache_tracking(&mut url, host, backend);
+                assert_eq!(url, clean);
+                assert_eq!(
+                    shared_backend_cache_key(host, backend, &url),
+                    shared_backend_cache_key(host, backend, &clean)
+                );
+                if backend == FUNNELCAKE_API_BACKEND {
+                    assert_eq!(
+                        strict_tv_cache_key(host, &url),
+                        strict_tv_cache_key(host, &clean)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_public_recommendations_drop_tracking() {
+        let base = format!(
+            "https://api.divine.video/api/users/{}/recommendations",
+            "a".repeat(64)
+        );
+        for (query, expected) in [
+            ("utm_source=x", "utm_source=x"),
+            ("seed=1&utm_source=x", "seed=1&utm_source=x"),
+            (
+                "view=tv&%73eed=1&utm_source=x",
+                "view=tv&%73eed=1&utm_source=x",
+            ),
+            ("view=tv&utm_source=x", "view=tv"),
+            (
+                "moderation_profile=strict&gclid=x",
+                "moderation_profile=strict",
+            ),
+        ] {
+            let mut url = Url::parse(&format!("{base}?{query}")).unwrap();
+            strip_cache_tracking(&mut url, CANONICAL_API_HOST, FUNNELCAKE_API_BACKEND);
+            assert_eq!(url.query(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn other_recommendation_routes_preserve_tracking_even_with_a_tv_selector() {
+        let id = "a".repeat(64);
+        for path in [
+            format!("/api/users/{id}/recommendations/sounds"),
+            format!("/api/experimental/users/{id}/cold-start-recommendations"),
+            format!("/api/videos/{id}/%72ecommendations"),
+            "/api/v2/videos/classics/recommendations".to_string(),
+        ] {
+            for query in ["limit=5&utm_source=x", "view=tv&utm_source=x"] {
+                let mut url =
+                    Url::parse(&format!("https://api.divine.video{path}?{query}")).unwrap();
+                strip_cache_tracking(&mut url, CANONICAL_API_HOST, FUNNELCAKE_API_BACKEND);
+                assert_eq!(url.query(), Some(query), "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn tracking_params_stay_on_unrelated_routes() {
+        for (host, backend, path) in [
+            ("login.divine.video", MAIN_BACKEND, "/"),
+            ("www.dvines.org", MAIN_BACKEND, "/"),
+            ("divine.video", MAIN_BACKEND, "/account-portability"),
+            ("media.divine.video", BLOSSOM_BACKEND, "/"),
+            ("divine.video", SHORTENER_BACKEND, "/l/link"),
+            (CANONICAL_API_HOST, FUNNELCAKE_API_BACKEND, "/other"),
+        ] {
+            let mut url = Url::parse(&format!("https://{host}{path}?utm_source=x")).unwrap();
+            strip_cache_tracking(&mut url, host, backend);
+            assert_eq!(url.query(), Some("utm_source=x"));
+        }
+    }
+
+    #[test]
     fn shared_backend_cache_key_isolates_public_hosts_on_the_same_path() {
         let url = Url::parse("https://divine.video/").unwrap();
         let apex = shared_backend_cache_key("divine.video", MAIN_BACKEND, &url);
@@ -4508,6 +4673,29 @@ mod tests {
             "/llms.txt",
             Some("GPTBot/1.2 ChatGPT-User/1.0"),
         ));
+    }
+
+    #[test]
+    fn reflectionbot_is_blocked_on_web_and_api_without_blocking_browsers_or_internal_calls() {
+        for (host, path) in [
+            ("divine.video", "/discovery"),
+            ("dvines.org", "/"),
+            ("api.divine.video", "/api/videos"),
+        ] {
+            let blocked = |ua| should_block_scraper_for_host(host, "GET", path, ua);
+            for ua in ["Reflectionbot/1.0", "Mozilla/5.0 (preREfLeCtiOnBOTpost)"] {
+                assert!(blocked(Some(ua)), "{host} {ua}");
+            }
+            for ua in [Some("Mozilla/5.0 Chrome/159"), Some("-"), Some(""), None] {
+                assert!(!blocked(ua), "{host} {ua:?}");
+            }
+        }
+        assert!(!should_block_scraper(
+            "GET",
+            "/robots.txt",
+            Some("Reflectionbot")
+        ));
+        assert!(!should_block_scraper("OPTIONS", "/", Some("Reflectionbot")));
     }
 
     #[test]

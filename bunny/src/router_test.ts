@@ -1902,6 +1902,120 @@ Deno.test("Bunny strict TV enforces policy and zero-Age on authenticated and cal
   }
 });
 
+Deno.test("Reflectionbot gets an uncached 403 before lookup and on both origin paths", async () => {
+  const mw = createPullZoneMiddleware();
+  const standalone = createRouterHandler({
+    fetcher: () => Promise.resolve(new Response("ok")),
+  });
+  for (const url of [
+    "https://divine.video/discovery",
+    "https://dvines.org/",
+    "https://api.divine.video/api/videos",
+  ]) {
+    for (const ua of ["Reflectionbot/1.0", "Mozilla/5.0 (preREfLeCtiOnBOTpost)"]) {
+      const request = new Request(url, { headers: { "user-agent": ua } });
+      for (const response of [
+        await mw.onClientRequest({ request }),
+        await mw.onOriginRequest({ request }),
+        await standalone(request),
+      ]) {
+        assert(response instanceof Response);
+        assertEquals(response.status, 403);
+        assertEquals(response.headers.get("cache-control"), "private, no-store");
+        assertEquals(response.headers.get("cdn-cache-control"), "no-store");
+      }
+    }
+    for (const ua of ["Mozilla/5.0 Chrome/159", "-", "", null]) {
+      const request = new Request(url, { headers: ua === null ? {} : { "user-agent": ua } });
+      assert(await mw.onClientRequest({ request }) === request);
+      assert(await mw.onOriginRequest({ request }) instanceof Request);
+      assertEquals((await standalone(request)).status, 200);
+    }
+  }
+});
+
+Deno.test("before-cache URLs drop only tracking fields and preserve raw functional queries", async () => {
+  const mw = createPullZoneMiddleware();
+  const tracking = "utm_source=x&UTM_medium=y&utm_campaign&utm_term=&utm_content=a&fbclid=1&gclid=2";
+  const params = "q=a%20b+c%2F%26utm_source%3Dx&tag=a&tag=b&view=tv&limit=5&cursor=+%3D&flag&empty=" +
+    "&moderation_profile=strict&utm_other=1&myfbclid=1&gclid_extra=2&raw=%FF";
+  for (const base of [
+    "https://api.divine.video/api/videos",
+    "https://divine.video/discovery",
+    "https://dvines.org/",
+  ]) {
+    for (const [query, expected] of [
+      [tracking, ""],
+      [`${tracking}&${params}&utm_source=again`, `?${params}`],
+      ["a=1&%75tm_source=test&b=2", "?a=1&b=2"],
+      [params, `?${params}`],
+    ]) {
+      const request = new Request(`${base}?${query}`, { headers: { "x-test": "kept" } });
+      const result = await mw.onClientRequest({ request });
+      assert(result instanceof Request);
+      assertEquals(result.url, base + expected);
+      assertEquals(result.headers.get("x-test"), "kept");
+      const upstream = await mw.onOriginRequest({ request: result });
+      assert(upstream instanceof Request);
+      assertEquals(new URL(upstream.url).search, expected);
+    }
+  }
+});
+
+Deno.test("only public recommendations drop tracking before cache lookup", async () => {
+  const mw = createPullZoneMiddleware();
+  const base = `https://api.divine.video/api/users/${"a".repeat(64)}/recommendations`;
+  for (const [query, expected] of [
+    ["utm_source=x", "utm_source=x"],
+    ["seed=1&utm_source=x", "seed=1&utm_source=x"],
+    ["view=tv&%73eed=1&utm_source=x", "view=tv&%73eed=1&utm_source=x"],
+    ["view=tv&utm_source=x", "view=tv"],
+    ["moderation_profile=strict&gclid=x", "moderation_profile=strict"],
+  ]) {
+    const request = new Request(`${base}?${query}`);
+    const result = await mw.onClientRequest({ request });
+    assert(result instanceof Request);
+    assertEquals(result.url, `${base}?${expected}`);
+  }
+});
+
+Deno.test("other recommendations keep tracking even with a TV selector", async () => {
+  const mw = createPullZoneMiddleware();
+  const id = "a".repeat(64);
+  for (const path of [
+    `/api/users/${id}/recommendations/sounds`,
+    `/api/experimental/users/${id}/cold-start-recommendations`,
+    `/api/videos/${id}/%72ecommendations`,
+    "/api/v2/videos/classics/recommendations",
+  ]) {
+    for (const query of ["limit=5&utm_source=x", "view=tv&utm_source=x"]) {
+      const request = new Request(`https://api.divine.video${path}?${query}`);
+      assert(await mw.onClientRequest({ request }) === request, request.url);
+    }
+  }
+});
+
+Deno.test("tracking normalization leaves pass routes, caller context and other backends alone", async () => {
+  const mw = createPullZoneMiddleware();
+  const api = "https://api.divine.video/api/videos?utm_source=x";
+  for (const request of [
+    new Request(api, { method: "POST" }),
+    new Request(api, { headers: { authorization: "fixture" } }),
+    new Request(api, { headers: { "x-pubkey": "a".repeat(64) } }),
+    new Request(api, { headers: { upgrade: "websocket" } }),
+    new Request("https://api.divine.video/api/docs?utm_source=x"),
+    new Request("https://api.divine.video/api/sounds/trending?utm_source=x"),
+    new Request("https://divine.video/l/code?utm_source=x"),
+    new Request("https://divine.video/.well-known/nostr.json?utm_source=x"),
+    new Request("https://media.divine.video/file?utm_source=x"),
+    new Request("https://login.divine.video/?utm_source=x"),
+    new Request("https://www.dvines.org/?utm_source=x"),
+    new Request("https://divine.video/account-portability/?utm_source=x"),
+  ]) {
+    assert(await mw.onClientRequest({ request }) === request, request.url);
+  }
+});
+
 Deno.test("scraper blocking, assistant guide, and static public info exemptions match src/main.rs", async () => {
   // Blocked training & SEO scrapers on catalog/API/profile routes.
   for (const ua of ["GPTBot/1.2", "ClaudeBot/1.0", "GoogleOther", "Bytespider", "AhrefsBot/7.0"]) {
