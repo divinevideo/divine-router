@@ -2496,26 +2496,34 @@ Deno.test("the name server owns alias resolution including negative answers", as
   assertEquals(urls, ["https://names.divine.video/api/username/lookup/first.last"]);
 });
 
-Deno.test("name server outages and invalid responses never become negative identities", async () => {
+Deno.test("name server lookup errors return uncached 503s and recover on retry", async () => {
+  const pubkey = "a".repeat(64);
   for (const fixture of [
     () => new Response("missing endpoint", { status: 404 }),
     () => Response.json({ error: "unexpected" }, { status: 404 }),
     () => Response.json({}, { status: 503 }),
-    () => Response.json({ pubkey: "a".repeat(64), relays: [], status: "held" }),
+    () => Response.json({ pubkey, relays: [], status: "held" }),
     () => Response.json({ pubkey: "invalid", relays: [], status: "active" }),
     () => { throw new Error("timeout"); },
   ]) {
-    const usernameStore = new NameServerUsernameStore(() => Promise.resolve(fixture()));
-    const request = new Request("https://alice.divine.video/.well-known/nostr.json");
-    for (const result of [
-      await createRouterHandler({ usernameStore })(request),
-      await createPullZoneMiddleware({ usernameStore }).onOriginRequest({ request }),
-    ]) {
+    let upstream = fixture;
+    const usernameStore = new NameServerUsernameStore(() => Promise.resolve(upstream()));
+    const request = new Request("https://alice.divine.video/.well-known/nostr.json?name=_");
+    const handler = createRouterHandler({ usernameStore });
+    const middleware = createPullZoneMiddleware({ usernameStore });
+    const middlewareRequest = () => middleware.onOriginRequest({ request });
+    for (const result of [await handler(request), await middlewareRequest()]) {
       assert(result instanceof Response);
       assertEquals(result.status, 503);
       assertEquals(result.headers.get("cache-control"), "no-store");
       assertEquals(result.headers.get("cdn-cache-control"), "no-store");
       assertEquals(result.headers.get("access-control-allow-origin"), "*");
+    }
+    upstream = () => Response.json(makeActiveUser(pubkey));
+    for (const result of [await handler(request), await middlewareRequest()]) {
+      assert(result instanceof Response);
+      assertEquals(result.status, 200);
+      assertEquals(await result.json(), { names: { _: pubkey } });
     }
   }
 });
