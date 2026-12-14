@@ -2542,7 +2542,10 @@ Deno.test("the name server owns alias resolution including negative answers", as
   const urls: string[] = [];
   const store = new NameServerUsernameStore((url) => {
     urls.push(String(url));
-    return Promise.resolve(Response.json({ ok: false, error: "Not found" }, { status: 404 }));
+    return Promise.resolve(Response.json({ ok: false, error: "Username not found" }, {
+      status: 404,
+      headers: { "content-type": "Application/JSON; charset=UTF-8" },
+    }));
   });
   assertEquals(await lookupUsernameWithFallback(store, "first.last"), null);
   assertEquals(urls, ["https://names.divine.video/api/username/lookup/first.last"]);

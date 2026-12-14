@@ -214,12 +214,12 @@ export class NameServerUsernameStore implements UsernameStore {
       );
       // A plain 404 also occurs when the deployment lacks this endpoint.
       if (![200, 404].includes(response.status) ||
-        response.headers.get("content-type")?.split(";")[0].trim() !== "application/json") {
+        response.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
         await response.body?.cancel();
         throw new UsernameLookupUnavailable();
       }
       const record = await response.json();
-      if (response.status === 404 && record?.ok === false && record.error === "Not found") {
+      if (response.status === 404 && record?.ok === false) {
         return null;
       }
       if (response.status !== 200 || record?.status !== "active" ||
