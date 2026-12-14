@@ -1962,6 +1962,23 @@ Deno.test("before-cache URLs drop only tracking fields and preserve raw function
   }
 });
 
+Deno.test("only public recommendations drop tracking before cache lookup", async () => {
+  const mw = createPullZoneMiddleware();
+  const base = `https://api.divine.video/api/users/${"a".repeat(64)}/recommendations`;
+  for (const [query, expected] of [
+    ["utm_source=x", "utm_source=x"],
+    ["seed=1&utm_source=x", "seed=1&utm_source=x"],
+    ["view=tv&%73eed=1&utm_source=x", "view=tv&%73eed=1&utm_source=x"],
+    ["view=tv&utm_source=x", "view=tv"],
+    ["moderation_profile=strict&gclid=x", "moderation_profile=strict"],
+  ]) {
+    const request = new Request(`${base}?${query}`);
+    const result = await mw.onClientRequest({ request });
+    assert(result instanceof Request);
+    assertEquals(result.url, `${base}?${expected}`);
+  }
+});
+
 Deno.test("tracking normalization leaves pass routes, caller context and other backends alone", async () => {
   const mw = createPullZoneMiddleware();
   const api = "https://api.divine.video/api/videos?utm_source=x";
@@ -1978,7 +1995,6 @@ Deno.test("tracking normalization leaves pass routes, caller context and other b
     new Request("https://login.divine.video/?utm_source=x"),
     new Request("https://www.dvines.org/?utm_source=x"),
     new Request("https://divine.video/account-portability/?utm_source=x"),
-    new Request(`https://api.divine.video/api/users/${"a".repeat(64)}/recommendations?seed=1&utm_source=x`),
   ]) {
     assert(await mw.onClientRequest({ request }) === request, request.url);
   }

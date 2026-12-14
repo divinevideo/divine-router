@@ -1367,17 +1367,21 @@ fn strict_tv_uses_caller_context(path: &str, url: &Url, has_pubkey: bool) -> boo
     // Funnelcake does not share recommendations with request-specific ranking
     // inputs. Pass these before lookup so private responses do not serialize
     // waiters behind repeated uncacheable fills.
-    let full = normalized_api_path_segments(path);
-    let raw = raw_split_api_path_segments(path);
-    let is_recommendations =
-        is_user_recommendations_segments(&full) || is_user_recommendations_segments(&raw);
-    is_recommendations
-        && url.query_pairs().any(|(name, _)| {
-            matches!(
-                name.as_ref(),
-                "followed_hashtags" | "preferred_languages" | "seed"
-            )
-        })
+    is_user_recommendations_path(path) && has_ranking_inputs(url)
+}
+
+fn is_user_recommendations_path(path: &str) -> bool {
+    is_user_recommendations_segments(&normalized_api_path_segments(path))
+        || is_user_recommendations_segments(&raw_split_api_path_segments(path))
+}
+
+fn has_ranking_inputs(url: &Url) -> bool {
+    url.query_pairs().any(|(name, _)| {
+        matches!(
+            name.as_ref(),
+            "followed_hashtags" | "preferred_languages" | "seed"
+        )
+    })
 }
 
 /// Use the same URL for cache lookup and the origin so a shared response
@@ -1411,6 +1415,13 @@ fn strip_cache_tracking(url: &mut Url, host: &str, backend: &str) {
         TRACKING.iter().any(|key| name.eq_ignore_ascii_case(key))
     };
     if query.split('&').any(is_tracking) {
+        // Default recommendations are personalized even without ranking inputs.
+        if api
+            && is_user_recommendations_path(url.path())
+            && (tv_request(url.path(), url) != Some(TvRequest::Strict) || has_ranking_inputs(url))
+        {
+            return;
+        }
         let clean = query
             .split('&')
             .filter(|field| !is_tracking(field))
@@ -3696,6 +3707,31 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn only_public_recommendations_drop_tracking() {
+        let base = format!(
+            "https://api.divine.video/api/users/{}/recommendations",
+            "a".repeat(64)
+        );
+        for (query, expected) in [
+            ("utm_source=x", "utm_source=x"),
+            ("seed=1&utm_source=x", "seed=1&utm_source=x"),
+            (
+                "view=tv&%73eed=1&utm_source=x",
+                "view=tv&%73eed=1&utm_source=x",
+            ),
+            ("view=tv&utm_source=x", "view=tv"),
+            (
+                "moderation_profile=strict&gclid=x",
+                "moderation_profile=strict",
+            ),
+        ] {
+            let mut url = Url::parse(&format!("{base}?{query}")).unwrap();
+            strip_cache_tracking(&mut url, CANONICAL_API_HOST, FUNNELCAKE_API_BACKEND);
+            assert_eq!(url.query(), Some(expected));
         }
     }
 

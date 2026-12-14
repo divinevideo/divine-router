@@ -570,7 +570,11 @@ export function normalizeCacheRequest(request: Request, host: string, url: URL):
   if (passthroughCacheMode(host, request.method, path, false, false, route.backend).kind === "Pass") {
     return request;
   }
-  if (api && strictTvUsesCallerContext(path, url, false)) return request;
+  // Default recommendations are personalized even without ranking inputs.
+  if (
+    api && isUserRecommendationsPath(path) &&
+    (tvRequest(path, url) !== "Strict" || hasRankingInputs(url))
+  ) return request;
 
   const query = kept.join("&");
   url.search = query ? `?${query}` : "";
@@ -986,13 +990,15 @@ export function strictTvUsesCallerContext(
     return true;
   }
 
-  const isUserRecommendations =
-    isUserRecommendationsSegments(normalizedApiPathSegments(path)) ||
-    isUserRecommendationsSegments(rawSplitApiPathSegments(path));
-  if (!isUserRecommendations) {
-    return false;
-  }
+  return isUserRecommendationsPath(path) && hasRankingInputs(url);
+}
 
+function isUserRecommendationsPath(path: string): boolean {
+  return isUserRecommendationsSegments(normalizedApiPathSegments(path)) ||
+    isUserRecommendationsSegments(rawSplitApiPathSegments(path));
+}
+
+function hasRankingInputs(url: URL): boolean {
   for (const name of url.searchParams.keys()) {
     if (
       name === "followed_hashtags" ||
