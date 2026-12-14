@@ -200,7 +200,7 @@ export class NameServerUsernameStore implements UsernameStore {
   constructor(private readonly fetcher: typeof fetch = fetch) {}
 
   async lookup(username: string): Promise<UsernameData | null> {
-    // The upstream trims input. Never build discovery links for a different spelling.
+    // Reject padded names before the upstream can trim them.
     if (!username || username.length > 253 || /\s/u.test(username) ||
       username === "." || username === "..") return null;
     try {
@@ -230,6 +230,7 @@ export class NameServerUsernameStore implements UsernameStore {
       const ready = record.atproto_state === "ready" &&
         typeof record.atproto_did === "string" && record.atproto_did.startsWith("did:");
       return {
+        username_canonical: record.username_canonical,
         pubkey: record.pubkey,
         status: "active",
         relays: record.relays,

@@ -10,9 +10,10 @@ import {
   buildUsernameNotFoundResponse,
   buildWebFingerJrd,
   candidateCacheAction,
+  CANONICAL_WEBFINGER_DOMAIN,
   classifyClientClass,
+  classifyHost,
   CLIENT_CLASS_HEADER,
-  EDGE_STALE_IF_ERROR_SECS,
   isStrictTvApiRequest,
   isUncacheablePaymentApiRoute,
   MAIN_BACKEND,
@@ -425,7 +426,18 @@ async function handleWebFinger(url: URL, store: UsernameStore): Promise<Response
 
   const userData = await lookupUsernameWithFallback(store, parsed.user);
   if (userData && userData.status === "active") {
-    return new Response(JSON.stringify(buildWebFingerJrd(parsed.user)), {
+    // Alias resolution happens upstream. Older responses cannot tell us
+    // which identity matched, so retry instead of guessing an actor ID.
+    const handle = store.resolvesAliases ? userData.username_canonical : parsed.user;
+    if (typeof handle !== "string" || !handle) throw new UsernameLookupUnavailable();
+    if (store.resolvesAliases) {
+      const host = `${handle}.${CANONICAL_WEBFINGER_DOMAIN}`;
+      if (
+        !/^[a-z0-9_-]{1,63}$/i.test(handle) || !URL.canParse(`https://${host}`) ||
+        classifyHost(host).kind !== "Username"
+      ) return webFingerNotFoundResponse();
+    }
+    return new Response(JSON.stringify(buildWebFingerJrd(handle)), {
       status: 200,
       headers: {
         "content-type": "application/jrd+json",

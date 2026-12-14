@@ -2439,7 +2439,7 @@ Deno.test("name server supplies profile, WebFinger, NIP-05 and ready DID without
   const usernameStore = new NameServerUsernameStore((input, init) => {
     calls.push(new Request(input, init));
     return Promise.resolve(Response.json({
-      pubkey, relays, status: "active", atproto_state: ready ? "ready" : "pending",
+      username_canonical: "alice", pubkey, relays, status: "active", atproto_state: ready ? "ready" : "pending",
       atproto_did: "did:plc:example",
     }));
   });
@@ -2483,6 +2483,58 @@ Deno.test("name server supplies profile, WebFinger, NIP-05 and ready DID without
     assertEquals(req.url, "https://names.divine.video/api/username/lookup/alice");
     assertEquals(req.redirect, "error");
     assertEquals([...req.headers], [["accept", "application/json"]]);
+  }
+});
+
+Deno.test("WebFinger uses one matched handle for every spelling in both entry points", async () => {
+  for (const [requested, matched] of [
+    ["café", "xn--caf-dma"],
+    ["xn--caf-dma", "xn--caf-dma"],
+    ["al\u00adice", "alice"],
+    ["al\u200bice", "alice"],
+    ["ａlice", "alice"],
+    ["first.last", "firstlast"],
+    ["legacy._user", "legacy_user"],
+  ]) {
+    const usernameStore = new NameServerUsernameStore((input) => {
+      assertEquals(new URL(String(input)).pathname, `/api/username/lookup/${encodeURIComponent(requested)}`);
+      return Promise.resolve(Response.json({
+        ...makeActiveUser("a".repeat(64)),
+        username_canonical: matched,
+      }));
+    });
+    const request = new Request(
+      `https://dvines.org/.well-known/webfinger?resource=acct:${encodeURIComponent(requested)}@dvines.org`,
+    );
+    const standalone = createRouterHandler({ usernameStore });
+    const middleware = createPullZoneMiddleware({ usernameStore });
+    for (const response of [await standalone(request), await middleware.onOriginRequest({ request })]) {
+      assert(response instanceof Response);
+      assertEquals(response.status, 200);
+      assertEquals(await response.json(), buildWebFingerJrd(matched));
+    }
+  }
+});
+
+Deno.test("WebFinger never guesses the handle from an old or unroutable lookup", async () => {
+  for (const [matched, status] of [
+    [undefined, 503], [null, 503], [42, 503], ["", 503],
+    ["first.last", 404], ["alice/other", 404], ["api", 404], ["a".repeat(64), 404],
+  ] as const) {
+    const usernameStore = new NameServerUsernameStore(() => Promise.resolve(Response.json({
+      ...makeActiveUser("a".repeat(64)),
+      username_canonical: matched,
+    })));
+    const request = new Request(
+      "https://divine.video/.well-known/webfinger?resource=acct:first.last@divine.video",
+    );
+    const standalone = createRouterHandler({ usernameStore });
+    const middleware = createPullZoneMiddleware({ usernameStore });
+    for (const response of [await standalone(request), await middleware.onOriginRequest({ request })]) {
+      assert(response instanceof Response);
+      assertEquals(response.status, status);
+      assertEquals(response.headers.get("cache-control"), "no-store");
+    }
   }
 });
 
