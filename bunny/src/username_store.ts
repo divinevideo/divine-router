@@ -243,14 +243,18 @@ export class NameServerUsernameStore implements UsernameStore {
   }
 }
 
-export function createUsernameStoreFromEnv(): UsernameStore {
-  if (Deno.env.get("USERNAME_SOURCE") === "name-server") {
+export function createUsernameStoreFromEnv(env: Pick<typeof Deno.env, "get"> = Deno.env): UsernameStore {
+  const source = env.get("USERNAME_SOURCE");
+  if (source === "name-server") {
     return new NameServerUsernameStore();
   }
-  const dbUrl = Deno.env.get("BUNNY_DB_URL");
-  const dbToken = Deno.env.get("BUNNY_DB_TOKEN");
+  if (source && source !== "database") {
+    throw new Error("USERNAME_SOURCE must be name-server, database or unset");
+  }
+  const dbUrl = env.get("BUNNY_DB_URL");
+  const dbToken = env.get("BUNNY_DB_TOKEN");
   if (dbUrl && dbToken) {
-    const ttlMs = Number.parseInt(Deno.env.get("USERNAME_CACHE_TTL_MS") ?? "30000", 10);
+    const ttlMs = Number.parseInt(env.get("USERNAME_CACHE_TTL_MS") ?? "30000", 10);
     return new BunnyDatabaseUsernameStore(
       dbUrl,
       dbToken,

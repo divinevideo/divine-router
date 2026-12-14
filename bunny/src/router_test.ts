@@ -1,7 +1,7 @@
 // ABOUTME: Comprehensive unit and integration test suite for the Bunny Edge Scripting router port.
 // ABOUTME: Mirrors every routing, header, caching, Accept-Encoding, and identity test in src/main.rs.
 
-import { assert, assertEquals, assertMatch } from "@std/assert";
+import { assert, assertEquals, assertMatch, assertThrows } from "@std/assert";
 import {
   ACTIVITYPUB_BACKEND,
   ACTIVITYPUB_BACKEND_HOST,
@@ -72,6 +72,7 @@ import {
 import { applyResponseCachePolicy, createPullZoneMiddleware, createRouterHandler } from "./handler.ts";
 import {
   BunnyDatabaseUsernameStore,
+  createUsernameStoreFromEnv,
   lookupUsernameWithFallback,
   MemoryUsernameStore,
   NameServerUsernameStore,
@@ -2429,6 +2430,16 @@ Deno.test("Bunny client hook bypasses fresh and stale cache entries only for nut
   assertEquals(response.body, null);
   assertEquals(response.headers.get("cache-control"), "private, no-store");
   assertEquals(response.headers.get("cdn-cache-control"), "no-store");
+});
+
+Deno.test("invalid username sources cannot silently switch discovery providers", () => {
+  const store = (source?: string) => createUsernameStoreFromEnv({
+    get: (key) => key === "USERNAME_SOURCE" ? source : "fixture",
+  });
+  assert(store("name-server") instanceof NameServerUsernameStore);
+  assert(store() instanceof BunnyDatabaseUsernameStore);
+  assert(store("database") instanceof BunnyDatabaseUsernameStore);
+  assertThrows(() => store("nameserver"), Error, "USERNAME_SOURCE");
 });
 
 Deno.test("name server supplies profile, WebFinger, NIP-05 and ready DID without viewer headers", async () => {
