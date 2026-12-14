@@ -2449,16 +2449,32 @@ Deno.test("name server supplies profile, WebFinger, NIP-05 and ready DID without
     headers: { authorization: "Bearer synthetic", cookie: "test=one" },
   });
   const nip = await handler(user("/.well-known/nostr.json?name=_"));
-  assertEquals((await nip.json()).names._, pubkey);
+  assertEquals(nip.status, 200);
+  assertEquals(await nip.json(), { names: { _: pubkey }, relays: { [pubkey]: relays } });
   const wf = await handler(new Request(
     "https://divine.video/.well-known/webfinger?resource=acct:alice@divine.video",
   ));
   assertEquals(wf.status, 200);
+  const jrd = await wf.json();
+  assertEquals(jrd.subject, "acct:alice@divine.video");
+  assertEquals(jrd.links, [
+    {
+      rel: "http://webfinger.net/rel/profile-page",
+      type: "text/html",
+      href: "https://alice.divine.video",
+    },
+    {
+      rel: "self",
+      type: "application/activity+json",
+      href: "https://divine.video/ap/users/alice",
+    },
+  ]);
   const profile = await edge.onOriginRequest({ request: user("/") });
   assert(profile instanceof Request);
   assertEquals(profile.headers.get("x-original-host"), "alice.divine.video");
   const did = await edge.onOriginRequest({ request: user("/.well-known/atproto-did") });
   assert(did instanceof Response);
+  assertEquals(did.status, 200);
   assertEquals(await did.text(), "did:plc:example");
   ready = false;
   assertEquals((await handler(user("/.well-known/atproto-did"))).status, 404);
