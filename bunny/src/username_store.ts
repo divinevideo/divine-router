@@ -1,9 +1,10 @@
 // ABOUTME: Username store abstraction for Bunny Edge Scripting (NIP-05, WebFinger, ATProto DID, profiles).
-// ABOUTME: Supports in-memory fixtures (tests/dev) and Bunny Database over the libSQL HTTP pipeline API.
+// ABOUTME: Supports fixtures, Bunny Database and direct lookups from the name server.
 
-import type { UsernameData } from "./router.ts";
+import { NAME_SERVER_BACKEND_HOST, type UsernameData } from "./router.ts";
 
 export interface UsernameStore {
+  readonly resolvesAliases?: boolean;
   lookup(username: string): Promise<UsernameData | null>;
 }
 
@@ -16,7 +17,7 @@ export async function lookupUsernameWithFallback(
   username: string,
 ): Promise<UsernameData | null> {
   const exact = await store.lookup(username);
-  if (exact) {
+  if (exact || store.resolvesAliases) {
     return exact;
   }
 
@@ -189,7 +190,60 @@ export class BunnyDatabaseUsernameStore implements UsernameStore {
   }
 }
 
+export class UsernameLookupUnavailable extends Error {}
+
+/** The name server checks the exact name (including inactive records) before
+ * considering a dotless alias. Never retry its negative answer under another name. */
+export class NameServerUsernameStore implements UsernameStore {
+  readonly resolvesAliases = true;
+
+  constructor(private readonly fetcher: typeof fetch = fetch) {}
+
+  async lookup(username: string): Promise<UsernameData | null> {
+    if (!username || username.length > 253 || username === "." || username === "..") return null;
+    try {
+      const response = await this.fetcher(
+        `https://${NAME_SERVER_BACKEND_HOST}/api/username/lookup/${encodeURIComponent(username)}`,
+        {
+          headers: { accept: "application/json" },
+          redirect: "error",
+          signal: AbortSignal.timeout(2000),
+        },
+      );
+      // A plain 404 also occurs when the deployment lacks this endpoint.
+      if (![200, 404].includes(response.status) ||
+        response.headers.get("content-type")?.split(";")[0].trim() !== "application/json") {
+        await response.body?.cancel();
+        throw new UsernameLookupUnavailable();
+      }
+      const record = await response.json();
+      if (response.status === 404 && record?.ok === false && record.error === "Not found") {
+        return null;
+      }
+      if (response.status !== 200 || record?.status !== "active" ||
+        typeof record.pubkey !== "string" || !/^[0-9a-f]{64}$/.test(record.pubkey) ||
+        !Array.isArray(record.relays) || !record.relays.every((r: unknown) => typeof r === "string")) {
+        throw new UsernameLookupUnavailable();
+      }
+      const ready = record.atproto_state === "ready" &&
+        typeof record.atproto_did === "string" && record.atproto_did.startsWith("did:");
+      return {
+        pubkey: record.pubkey,
+        status: "active",
+        relays: record.relays,
+        atproto_state: ready ? "ready" : null,
+        atproto_did: ready ? record.atproto_did : null,
+      };
+    } catch {
+      throw new UsernameLookupUnavailable();
+    }
+  }
+}
+
 export function createUsernameStoreFromEnv(): UsernameStore {
+  if (Deno.env.get("USERNAME_SOURCE") === "name-server") {
+    return new NameServerUsernameStore();
+  }
   const dbUrl = Deno.env.get("BUNNY_DB_URL");
   const dbToken = Deno.env.get("BUNNY_DB_TOKEN");
   if (dbUrl && dbToken) {

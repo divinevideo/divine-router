@@ -74,6 +74,7 @@ import {
   BunnyDatabaseUsernameStore,
   lookupUsernameWithFallback,
   MemoryUsernameStore,
+  NameServerUsernameStore,
 } from "./username_store.ts";
 
 Deno.test("API path decoding preserves opaque segments", () => {
@@ -2428,4 +2429,76 @@ Deno.test("Bunny client hook bypasses fresh and stale cache entries only for nut
   assertEquals(response.body, null);
   assertEquals(response.headers.get("cache-control"), "private, no-store");
   assertEquals(response.headers.get("cdn-cache-control"), "no-store");
+});
+
+Deno.test("name server supplies profile, WebFinger, NIP-05 and ready DID without viewer headers", async () => {
+  const pubkey = "a".repeat(64);
+  const relays = ["wss://relay.example"];
+  const calls: Request[] = [];
+  let ready = true;
+  const usernameStore = new NameServerUsernameStore((input, init) => {
+    calls.push(new Request(input, init));
+    return Promise.resolve(Response.json({
+      pubkey, relays, status: "active", atproto_state: ready ? "ready" : "pending",
+      atproto_did: "did:plc:example",
+    }));
+  });
+  const handler = createRouterHandler({ usernameStore });
+  const edge = createPullZoneMiddleware({ usernameStore });
+  const user = (path: string) => new Request("https://alice.divine.video" + path, {
+    headers: { authorization: "Bearer synthetic", cookie: "test=one" },
+  });
+  const nip = await handler(user("/.well-known/nostr.json?name=_"));
+  assertEquals((await nip.json()).names._, pubkey);
+  const wf = await handler(new Request(
+    "https://divine.video/.well-known/webfinger?resource=acct:alice@divine.video",
+  ));
+  assertEquals(wf.status, 200);
+  const profile = await edge.onOriginRequest({ request: user("/") });
+  assert(profile instanceof Request);
+  assertEquals(profile.headers.get("x-original-host"), "alice.divine.video");
+  const did = await edge.onOriginRequest({ request: user("/.well-known/atproto-did") });
+  assert(did instanceof Response);
+  assertEquals(await did.text(), "did:plc:example");
+  ready = false;
+  assertEquals((await handler(user("/.well-known/atproto-did"))).status, 404);
+  assertEquals(calls.length, 5);
+  for (const req of calls) {
+    assertEquals(req.url, "https://names.divine.video/api/username/lookup/alice");
+    assertEquals(req.redirect, "error");
+    assertEquals([...req.headers], [["accept", "application/json"]]);
+  }
+});
+
+Deno.test("the name server owns alias resolution including negative answers", async () => {
+  const urls: string[] = [];
+  const store = new NameServerUsernameStore((url) => {
+    urls.push(String(url));
+    return Promise.resolve(Response.json({ ok: false, error: "Not found" }, { status: 404 }));
+  });
+  assertEquals(await lookupUsernameWithFallback(store, "first.last"), null);
+  assertEquals(urls, ["https://names.divine.video/api/username/lookup/first.last"]);
+});
+
+Deno.test("name server outages and invalid responses never become negative identities", async () => {
+  for (const fixture of [
+    () => new Response("missing endpoint", { status: 404 }),
+    () => Response.json({ error: "unexpected" }, { status: 404 }),
+    () => Response.json({}, { status: 503 }),
+    () => Response.json({ pubkey: "a".repeat(64), relays: [], status: "held" }),
+    () => Response.json({ pubkey: "invalid", relays: [], status: "active" }),
+    () => { throw new Error("timeout"); },
+  ]) {
+    const usernameStore = new NameServerUsernameStore(() => Promise.resolve(fixture()));
+    const request = new Request("https://alice.divine.video/.well-known/nostr.json");
+    for (const result of [
+      await createRouterHandler({ usernameStore })(request),
+      await createPullZoneMiddleware({ usernameStore }).onOriginRequest({ request }),
+    ]) {
+      assert(result instanceof Response);
+      assertEquals(result.status, 503);
+      assertEquals(result.headers.get("cache-control"), "no-store");
+      assertEquals(result.headers.get("cdn-cache-control"), "no-store");
+    }
+  }
 });

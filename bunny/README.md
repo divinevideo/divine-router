@@ -58,8 +58,9 @@ curl -H 'Host: api.divine.video' http://127.0.0.1:8787/api/videos
      - Bypass cache for non-`GET` methods (`POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`) and `HEAD`.
 4. **Before production without `PUBLIC_HOST_OVERRIDE`:** verify on hosted Bunny that `onClientRequest` and `onOriginRequest` see the incoming `Host` header. Bunny documents the middleware request URL as the origin URL, so the client hook needs the incoming header to identify the public API host. Also verify that `onOriginResponse` receives the rewritten origin request carrying the router-set `X-Original-Host`. Set `ROUTER_HOP_TOKEN` (a random secret, set in the Bunny dashboard rather than on the `deploy_bunny.py` command line) so the hop marker matches across isolates. Run the Pull Zone probe afterwards to verify native `HIT`s across `Accept-Encoding` variants.
 5. **Optional Phase 2 (`divine.video` + `*.divine.video`):**
-   - Provision a replicated **Bunny Database** (`usernames` table) and set `BUNNY_DB_URL` + `BUNNY_DB_TOKEN`.
-   - Sync writes from `divine-name-server` into Bunny Database alongside Fastly KV during migration.
+   - For direct username reads, deploy [the name server lookup endpoint](https://github.com/divinevideo/divine-name-server/pull/130) first. Confirm an active fixture returns its public key and relay hints, a missing fixture returns JSON with HTTP 404, and only a ready AT Protocol identity returns a DID. A plain 404 means the endpoint is unavailable.
+   - Set `USERNAME_SOURCE=name-server` on the wildcard middleware. This takes precedence over database settings. The router calls `https://names.divine.video/api/username/lookup/<name>` for profiles, NIP-05, WebFinger and AT Protocol discovery. The name server owns dotted aliases. An outage returns an uncached 503. Check each route and hostname isolation on a test zone before changing DNS.
+   - Alternatively, provision a replicated **Bunny Database** (`usernames` table), set `BUNNY_DB_URL` + `BUNNY_DB_TOKEN`, and sync writes from `divine-name-server`. To roll back from direct lookups, switch traffic back to the previous router before removing `USERNAME_SOURCE` unless that replica is current.
    - For wildcard `*.divine.video` TLS while DNS remains on Cloudflare, automate ACME DNS-01 cert upload via the Bunny Pull Zone API (or move DNS to Bunny DNS for native wildcard Let's Encrypt).
 
 ### Deploying
@@ -100,7 +101,7 @@ These are intentional and covered by `bunny/src/router_test.ts`:
 
 - `UseStaleWhileOffline` is zone-wide. Non-API routes opt out with `stale-if-error=0` in `CDN-Cache-Control`; whether Bunny honors that header-level opt-out is unverified.
 - `deploy_bunny.py --env KEY=VALUE` puts values in the process argument list. Pass secrets such as `BUNNY_DB_TOKEN` through the Bunny dashboard or an environment-scoped secret instead.
-- Phase 2 username lookups: a Bunny Database outage makes each lookup wait up to the 5s timeout and then 404, and a missing `BUNNY_DB_URL`/`BUNNY_DB_TOKEN` silently uses an empty store. Add backoff and a startup check before enabling username routes on Bunny.
+- Phase 2 database mode only: a Bunny Database outage makes each lookup wait up to the 5s timeout and then 404, and a missing `BUNNY_DB_URL`/`BUNNY_DB_TOKEN` silently uses an empty store. Add backoff and a startup check before enabling username routes on Bunny.
 
 ## A/B Benchmarking Against Fastly
 

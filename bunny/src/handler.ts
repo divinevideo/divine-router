@@ -46,6 +46,7 @@ import {
 import {
   lookupUsernameWithFallback,
   NullUsernameStore,
+  UsernameLookupUnavailable,
   type UsernameStore,
 } from "./username_store.ts";
 
@@ -394,6 +395,14 @@ export function applyResponseCachePolicy(
   });
 }
 
+function lookupFailure(error: unknown): Response {
+  if (!(error instanceof UsernameLookupUnavailable)) throw error;
+  return new Response(null, {
+    status: 503,
+    headers: { "cache-control": "no-store", "cdn-cache-control": "no-store" },
+  });
+}
+
 async function handleWebFinger(url: URL, store: UsernameStore): Promise<Response> {
   const resource = url.searchParams.get("resource") ?? "";
   const parsed = parseWebFingerResource(resource);
@@ -580,7 +589,7 @@ export function createRouterHandler(
   const store = config.usernameStore ?? new NullUsernameStore();
   const fetcher = config.fetcher ?? fetch;
 
-  return async (request: Request): Promise<Response> => {
+  const handle = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
     const originalHost = resolvePublicHost(request, config);
     const originalProto = resolveRequestProto(request);
@@ -673,6 +682,7 @@ export function createRouterHandler(
       }
     }
   };
+  return (request) => handle(request).catch(lookupFailure);
 }
 
 /**
@@ -891,5 +901,9 @@ export function createPullZoneMiddleware(config: RouterConfig = {}) {
     );
   };
 
-  return { onClientRequest, onOriginRequest, onOriginResponse };
+  return {
+    onClientRequest,
+    onOriginRequest: (ctx: { request: Request }) => onOriginRequest(ctx).catch(lookupFailure),
+    onOriginResponse,
+  };
 }
