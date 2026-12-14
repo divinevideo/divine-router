@@ -8,8 +8,8 @@ Deno/TypeScript port of `divine-router` (`src/main.rs`) for evaluating **Bunny E
 
 | File | Mode | When to use |
 | --- | --- | --- |
-| `src/main.ts` | **Standalone Edge Script** (`BunnySDK.net.http.serve`) | Full multi-backend router (`api.divine.video`, `divine.video`, `*.divine.video`, `*.dvines.org`) with WebFinger, NIP-05, ATProto DID, and profile routing. |
-| `src/middleware.ts` | **Pull Zone Middleware** (`BunnySDK.net.http.servePullZone`) | Lowest-cost option for `api.divine.video`: cache HITs are served directly by Bunny's 119-PoP CDN with **$0 script compute**; the script only runs on cache MISSes (`onOriginRequest` / `onOriginResponse`). |
+| `src/main.ts` | **Standalone Edge Script** (`BunnySDK.net.http.serve`) | Dashboard preview or local testing of the full multi-backend router, including WebFinger, NIP-05, ATProto DID, and profile routing. |
+| `src/middleware.ts` | **Pull Zone Middleware** (`BunnySDK.net.http.servePullZone`) | Cached API traffic. `onClientRequest` runs on every request, including cache hits. Only kind-10019 payment lookups are proxied directly by that hook. |
 | `src/dev_server.ts` | Local Deno HTTP server | Local verification using `../kv_usernames.json`. |
 
 ## Local Verification
@@ -36,7 +36,7 @@ curl -H 'Host: api.divine.video' http://127.0.0.1:8787/api/videos
 
 `api.divine.video` is the cleanest first cutover target because it has **zero Fastly backend or KV dependencies** (it only routes to GKE `relay.divine.video`, `relay2.divine.video`, `api-relay-prod.divine.video`, and Cloudflare `sounds.divine.video`).
 
-1. **Create a Bunny Edge Script** (test both **Standalone** `src/main.ts` and **Pull Zone Middleware** `src/middleware.ts` with default origin `https://relay.divine.video`).
+1. **Create a Pull Zone Middleware Edge Script** from `src/middleware.ts` with default origin `https://relay.divine.video`. Use the local standalone server for comparison.
 2. **Set staging environment variable** (staging only — remove before production cutover if sharing the Pull Zone across multiple hosts):
    - `PUBLIC_HOST_OVERRIDE=api.divine.video` so requests arriving on `*.bunny.run` or `*.b-cdn.net` execute the exact `api.divine.video` routing rules (`mobile_api`, `sound_proxy`, `funnelcake_api`).
 3. **Configure the fronting Bunny Pull Zone** to match Fastly's cache contract:
@@ -44,8 +44,11 @@ curl -H 'Host: api.divine.video' http://127.0.0.1:8787/api/videos
    - **Serve Stale:** Enable `UseStaleWhileUpdating` (`stale-while-revalidate`) and `UseStaleWhileOffline` (`stale-if-error`).
    - **Request Coalescing:** Enable to collapse concurrent cache misses against ClickHouse.
    - **Cache-Control / Smart Cache:** Honor origin `Cache-Control` / `CDN-Cache-Control` for `application/json` (do not restrict caching to static extensions).
+   - **Run script before cache:** Enable [before-cache execution](https://bunny.net/docs/scripting/before-cache). The deploy script verifies this setting before retiring the legacy nutzap URL rule. The client hook uses the same parsed request and path predicate as the Bunny proxy. It fetches kind-10019 data directly, so existing cache entries, stale fallback, and Pull Zone request coalescing are skipped. Other requests continue to the normal Pull Zone cache lookup.
    - **Edge Rules (pre-cache bypasses, essential for Middleware mode):** `bunny/deploy_bunny.py` creates and reconciles these (rules prefixed `divine-router:`); the script is the source of truth.
      - Bypass cache when the `Authorization` or `X-Pubkey` request header is present, and mark those responses `Cache-Control: private, no-store`.
+     - Bypass cache for scraper and assistant User-Agents using case-insensitive Lua patterns. The script still decides whether a request is blocked and applies the host, method, and path exceptions.
+     - Disable request coalescing for scraper, assistant, search and social User-Agents so their origin responses are not shared with other client classes in flight.
      - Bypass cache for caller-specific recommendations (`/api/users/*/recommendations` with `followed_hashtags`, `preferred_languages`, or `seed`).
      - Bypass cache for candidate hosts (`api2.divine.video`, `relay2.divine.video`).
      - Bypass cache for `/.well-known/*`, `/ap`, `/ap/*`, `/nodeinfo`, `/nodeinfo/*`, `/api/docs*`.
@@ -53,7 +56,7 @@ curl -H 'Host: api.divine.video' http://127.0.0.1:8787/api/videos
      - Bypass cache for the sound proxy routes (`/api/sounds/providers`, `/api/sounds/trending`, `/api/sounds/*/videos`).
      - Bypass cache for short links (`/l`, `/l/*`, `/api/links`, `/api/links/*` on `divine.video` and `www.divine.video`).
      - Bypass cache for non-`GET` methods (`POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`) and `HEAD`.
-4. **Before production without `PUBLIC_HOST_OVERRIDE`:** confirm on the real Bunny runtime that `onOriginRequest` sees the client's `Host` header and that `onOriginResponse` receives the rewritten origin request (the one carrying the router-set `X-Original-Host`). The SDK's local emulation behaves this way, but the hosted runtime has not been checked. Set `ROUTER_HOP_TOKEN` (a random secret, set in the Bunny dashboard rather than on the `deploy_bunny.py` command line) so the hop marker matches even if the two hooks run in different isolates; without it, a mismatch fails closed and silently turns off API caching. Run the probe against the Pull Zone afterwards: its `Accept-Encoding` dedup check requires cache `HIT`s, so it fails if API caching is off.
+4. **Before production without `PUBLIC_HOST_OVERRIDE`:** verify on hosted Bunny that `onClientRequest` and `onOriginRequest` see the incoming `Host` header. Bunny documents the middleware request URL as the origin URL, so the client hook needs the incoming header to identify the public API host. Also verify that `onOriginResponse` receives the rewritten origin request carrying the router-set `X-Original-Host`. Set `ROUTER_HOP_TOKEN` (a random secret, set in the Bunny dashboard rather than on the `deploy_bunny.py` command line) so the hop marker matches across isolates. Run the Pull Zone probe afterwards to verify native `HIT`s across `Accept-Encoding` variants.
 5. **Optional Phase 2 (`divine.video` + `*.divine.video`):**
    - Provision a replicated **Bunny Database** (`usernames` table) and set `BUNNY_DB_URL` + `BUNNY_DB_TOKEN`.
    - Sync writes from `divine-name-server` into Bunny Database alongside Fastly KV during migration.
@@ -70,7 +73,15 @@ python3 bunny/deploy_bunny.py --name divine-router-api-middleware --mode middlew
   --env PUBLIC_HOST_OVERRIDE=api.divine.video
 ```
 
-The script upserts the Edge Script, its variables and code, publishes it, then applies the Pull Zone settings and Edge Rules above.
+Use a dedicated middleware script per Pull Zone. Publishing updates every attached zone, and the deploy helper manages one Pull Zone at a time. The helper checks the bundle for the client hook and confirms the attachment before updating variables or publishing. It then applies the Pull Zone settings and Edge Rules above.
+
+Use middleware for hosted API traffic. For a cached standalone setup, move traffic to a middleware Pull Zone before adopting this revision. Use the Bunny dashboard preview or the local Deno server for standalone testing. Bunny's public script URLs are [backed by Pull Zones](https://bunny.net/docs/domains#edge-scripting).
+
+The Funnelcake origin must include [kind-10019 support](https://github.com/divinevideo/divine-funnelcake/pull/1776). Its `/api` HTTPRoute has no URL rewrite. Axum expects literal `api`, `users`, and `events` segments separated by single slashes and percent-decodes the path parameters. Kind spellings such as `010019`, `+10019`, `%2B10019`, and `%31%30%30%31%39` select the same payment route.
+
+In staging, exercise a prepopulated fresh and expired payment URL with an origin `503`. Both requests should return `503` and `no-store`. Include an encoded kind, a dot-segment spelling, and a query string. Verify that repeated slashes and a kind such as `11019` pass through the client hook, and that kind `10002` and video-zap reads still produce native cache hits. This also verifies the hosted hook runs at the configured phase.
+
+When [rolling back a Bunny deployment](https://bunny.net/docs/scripting/deployments), select a revision with the client hook. Before rolling back to an older revision without the hook, restore a Pull Zone bypass for payment lookups or move payment traffic to Fastly.
 
 ## Deliberate differences from Fastly
 
@@ -80,9 +91,9 @@ These are intentional and covered by `bunny/src/router_test.ts`:
 - **Fallback statuses.** The fallback TTL applies only to 200, 203, 204, 206, 300, 301, 404 and 410. Fastly's hook runs for every non-5xx; here 400, 401, 403, 429 and 302 are never given a TTL.
 - **Uncacheable wins over Surrogate-Control.** An origin `Cache-Control: private`, `no-store` or `no-cache` is never stored, even when `Surrogate-Control` sets a TTL.
 - **Set-Cookie.** A response that sets a cookie gets `no-store` in both `Cache-Control` and `CDN-Cache-Control`, even if the origin marked it public.
-- **Pass routes.** Pass responses get `Cache-Control: no-store` (`private, no-store` with `Authorization`) and `CDN-Cache-Control: no-store`, so neither Bunny nor a downstream cache keeps them. Fastly's pass leaves the client header alone.
+- **Pass routes.** Standard `Pass` sets `Cache-Control: no-store`, or `private, no-store` for authorized requests and origin-private responses. The shared helper sets `CDN-Cache-Control: no-store` and strips `Surrogate-Control`, `Surrogate-Key`, `CDN-Tag`, and `Expires`. Some origin responses reaching that helper from the cacheable branch retain an existing client `private`, `no-store`, or `no-cache` directive. Strict-TV `Pass` uses its dedicated response policy and retains origin `Expires`. Fastly applies the same standard no-store headers to LNURL-pay discovery and kind-10019 payment responses.
 - **Authenticated requests in middleware mode.** Any response to a request with `Authorization` is marked `private, no-store`, matching the Pull Zone Edge Rule. Standalone mode keeps `src/main.rs` behavior (non-API routes stay cacheable per origin headers); behind a Pull Zone the same Edge Rule applies the stamp there too.
-- **Stale-if-error pin.** On API and RSS routes the 24h `stale-if-error` replaces any origin value in `CDN-Cache-Control`, as Fastly's `set_stale_if_error` does.
+- **Stale-if-error pin.** On eligible cacheable API and RSS routes (excluding pass routes such as `/api/users/{pubkey}/events/10019`), the 24h `stale-if-error` replaces any origin value in `CDN-Cache-Control`, as Fastly's `set_stale_if_error` does.
 - **Standalone decompression.** Deno's `fetch` decodes gzip and br bodies (unless the upstream `Accept-Encoding` is exactly `identity`) but keeps `Content-Encoding` and the compressed `Content-Length`. The Standalone handler drops both so clients get a correctly labelled body, which the serving layer may re-compress. Confirm on Bunny's runtime before relying on Standalone mode; `fetchDecodesBodies: false` turns this off.
 
 ## Known limitations

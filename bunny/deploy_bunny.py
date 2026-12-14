@@ -5,14 +5,14 @@
 """Deploy divine-router to Bunny Edge Scripting (Standalone or Pull Zone Middleware).
 
 Examples:
-    # Deploy Standalone Edge Script for api.divine.video staging evaluation:
+    # Publish a Standalone Edge Script for dashboard preview:
     python3 bunny/deploy_bunny.py \\
         --name divine-router-api-standalone \\
         --mode standalone \\
         --bundle bunny/dist/standalone.js \\
         --env PUBLIC_HOST_OVERRIDE=api.divine.video
 
-    # Deploy Pull Zone Middleware Edge Script (cache HITs cost $0 compute):
+    # Deploy Pull Zone Middleware with the payment cache decision before lookup:
     python3 bunny/deploy_bunny.py \\
         --name divine-router-api-middleware \\
         --mode middleware \\
@@ -24,6 +24,7 @@ Examples:
 import argparse
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -38,6 +39,7 @@ SCRIPT_TYPE_MAP = {
     "standalone": 1,
     "middleware": 2,
 }
+PRE_CACHE_EXECUTION_PHASE = 2
 
 
 def load_api_key() -> str:
@@ -121,11 +123,92 @@ def upsert_env_vars(client: BunnyClient, script_id: int, env_vars: Dict[str, str
             )
 
 
+# Keep in sync with both User-Agent policy lists in bunny/src/router.ts.
+SCRAPER_BYPASS_UA_TOKENS = [
+    "gptbot", "claudebot", "anthropic-ai", "bytespider", "amazonbot",
+    "meta-externalagent", "facebookbot", "googleother", "googleother-image",
+    "googleother-video", "ccbot", "petalbot", "semrushbot", "ahrefsbot",
+    "mj12bot", "dotbot", "dataforseobot", "blexbot", "diffbot",
+    "applebot-extended", "scrapy", "imagesiftbot", "youbot", "cohere-ai",
+    "cohere-training-data-crawler", "ai2bot", "ai2bot-dolma", "timpibot",
+    "omgilibot", "webzio-extended", "deepseekbot", "pangubot", "chatgpt-user",
+    "oai-searchbot", "claude-web", "claude-user", "claude-searchbot",
+    "meta-externalfetcher", "perplexitybot",
+]
+
+# Keep in sync with the search and social client classes in bunny/src/router.ts.
+CLIENT_CLASS_UA_TOKENS = [
+    "googlebot", "bingbot", "yandexbot", "duckduckbot", "baiduspider", "applebot",
+    "facebookexternalhit", "twitterbot", "linkedinbot", "slackbot", "discordbot",
+    "telegrambot", "whatsapp", "signal", "embedly", "quora link preview",
+    "showyoubot", "outbrain", "pinterestbot", "pinterest/0.", "vkshare",
+    "w3c_validator", "facebot", "ia_archiver",
+]
+
+
+def user_agent_pattern(token: str) -> str:
+    # Bunny runs Lua string.find for pattern: conditions. Match case-insensitively
+    # anywhere in the header.
+    # https://bunny.net/docs/cdn/edge-rules/pattern-matching
+    return "pattern:" + "".join(
+        f"[{c}{c.upper()}]" if "a" <= c <= "z" else f"%{c}" if c in "^$()%.[]*+-?" else c
+        for c in token
+    )
+
+
+def build_user_agent_rules(
+    tokens: List[str], description: str, action: Dict[str, Any]
+) -> List[Dict[str, Any]]:
+    rules: List[Dict[str, Any]] = []
+    patterns = [user_agent_pattern(token) for token in tokens]
+    # Pack 5 PatternMatches per Trigger and up to 5 Triggers (25 patterns) per Edge Rule.
+    chunks = [patterns[i : i + 25] for i in range(0, len(patterns), 25)]
+    for idx, chunk in enumerate(chunks, start=1):
+        triggers = [
+            {
+                "Type": 1,  # RequestHeader
+                "PatternMatchingType": 0,  # MatchAny
+                "Parameter1": "User-Agent",
+                "PatternMatches": chunk[j : j + 5],
+            }
+            for j in range(0, len(chunk), 5)
+        ]
+        rules.append(
+            {
+                "Description": f"divine-router: {description} (part {idx})",
+                "Enabled": True,
+                **action,
+                "TriggerMatchingType": 0,  # MatchAny
+                "Triggers": triggers,
+            }
+        )
+    return rules
+
+
+def build_scraper_bypass_rules() -> List[Dict[str, Any]]:
+    return build_user_agent_rules(
+        SCRAPER_BYPASS_UA_TOKENS,
+        "bypass cache for scraper/assistant UAs",
+        {
+            "ActionType": 3,  # OverrideCacheTime
+            "ActionParameter1": "0",
+            "ExtraActions": [
+                {"ActionType": 34},  # DisableRequestCoalescing
+                {
+                    "ActionType": 5,  # SetResponseHeader
+                    "ActionParameter1": "Cache-Control",
+                    "ActionParameter2": "private, no-store",
+                },
+            ],
+        },
+    )
+
+
 def configure_api_pull_zone(
     client: BunnyClient,
     pull_zone_id: int,
     *,
-    middleware_script_id: Optional[int] = None,
+    middleware_script_id: int,
 ) -> Dict[str, Any]:
     """Configure a Bunny Standard Pull Zone to mirror divine-router's API cache contract."""
     update: Dict[str, Any] = {
@@ -147,39 +230,41 @@ def configure_api_pull_zone(
         "OriginRetries": 1,
         "OriginConnectTimeout": 10,
         "OriginResponseTimeout": 30,
+        "MiddlewareScriptId": middleware_script_id,
+        "EdgeScriptExecutionPhase": PRE_CACHE_EXECUTION_PHASE,
     }
-    if middleware_script_id is not None:
-        update["MiddlewareScriptId"] = middleware_script_id
-
-    updated = client.request("POST", f"/pullzone/{pull_zone_id}", update)
+    client.request("POST", f"/pullzone/{pull_zone_id}", update)
 
     # Ensure cache-bypass Edge Rules exist so authenticated, mutating, and
     # delegated routes never serve cached or stale responses.
     pz = client.request("GET", f"/pullzone/{pull_zone_id}")
+    if (
+        pz.get("MiddlewareScriptId") != middleware_script_id
+        or pz.get("EdgeScriptExecutionPhase") != PRE_CACHE_EXECUTION_PHASE
+    ):
+        raise RuntimeError("Pull Zone did not confirm the payment middleware is enabled before cache lookup")
     existing_rules = {r.get("Description"): r for r in (pz.get("EdgeRules") or [])}
 
     desired_rules: List[Dict[str, Any]] = [
+        *build_scraper_bypass_rules(),
+        # The response's no-store policy does not separate in-flight requests.
+        *build_user_agent_rules(
+            CLIENT_CLASS_UA_TOKENS,
+            "disable request coalescing for search and social UAs",
+            {"ActionType": 34},  # DisableRequestCoalescing
+        ),
         {
             "Description": "divine-router: bypass cache when Authorization header is present",
             "Enabled": True,
             "ActionType": 3,  # OverrideCacheTime
             "ActionParameter1": "0",
-            "TriggerMatchingType": 0,  # MatchAny
-            "Triggers": [
+            "ExtraActions": [
                 {
-                    "Type": 1,  # RequestHeader
-                    "PatternMatchingType": 0,  # MatchAny
-                    "Parameter1": "Authorization",
-                    "PatternMatches": ["*"],
+                    "ActionType": 5,  # SetResponseHeader
+                    "ActionParameter1": "Cache-Control",
+                    "ActionParameter2": "private, no-store",
                 }
             ],
-        },
-        {
-            "Description": "divine-router: mark Authorization responses private no-store",
-            "Enabled": True,
-            "ActionType": 5,  # SetResponseHeader
-            "ActionParameter1": "Cache-Control",
-            "ActionParameter2": "private, no-store",
             "TriggerMatchingType": 0,  # MatchAny
             "Triggers": [
                 {
@@ -195,6 +280,13 @@ def configure_api_pull_zone(
             "Enabled": True,
             "ActionType": 3,  # OverrideCacheTime
             "ActionParameter1": "0",
+            "ExtraActions": [
+                {
+                    "ActionType": 5,  # SetResponseHeader
+                    "ActionParameter1": "Cache-Control",
+                    "ActionParameter2": "private, no-store",
+                }
+            ],
             "TriggerMatchingType": 0,  # MatchAny
             "Triggers": [
                 {
@@ -206,23 +298,7 @@ def configure_api_pull_zone(
             ],
         },
         {
-            "Description": "divine-router: mark X-Pubkey responses private no-store",
-            "Enabled": True,
-            "ActionType": 5,  # SetResponseHeader
-            "ActionParameter1": "Cache-Control",
-            "ActionParameter2": "private, no-store",
-            "TriggerMatchingType": 0,  # MatchAny
-            "Triggers": [
-                {
-                    "Type": 1,  # RequestHeader
-                    "PatternMatchingType": 0,  # MatchAny
-                    "Parameter1": "X-Pubkey",
-                    "PatternMatches": ["*"],
-                }
-            ],
-        },
-        {
-            "Description": "divine-router: bypass cache for caller-specific recommendations",
+            "Description": "divine-router: bypass cache for caller-specific recommendations (part 1)",
             "Enabled": True,
             "ActionType": 3,  # OverrideCacheTime
             "ActionParameter1": "0",
@@ -235,6 +311,21 @@ def configure_api_pull_zone(
                         "*://*/api/users/*/recommendations?*followed_hashtags*",
                         "*://*/api/users/*/recommendations/?*followed_hashtags*",
                         "*://*/api/users/*/recommendations?*preferred_languages*",
+                    ],
+                }
+            ],
+        },
+        {
+            "Description": "divine-router: bypass cache for caller-specific recommendations (part 2)",
+            "Enabled": True,
+            "ActionType": 3,  # OverrideCacheTime
+            "ActionParameter1": "0",
+            "TriggerMatchingType": 0,  # MatchAny
+            "Triggers": [
+                {
+                    "Type": 0,  # Url
+                    "PatternMatchingType": 0,  # MatchAny
+                    "PatternMatches": [
                         "*://*/api/users/*/recommendations/?*preferred_languages*",
                         "*://*/api/users/*/recommendations?*seed*",
                         "*://*/api/users/*/recommendations/?*seed*",
@@ -310,7 +401,7 @@ def configure_api_pull_zone(
             ],
         },
         {
-            "Description": "divine-router: bypass cache for exact mobile API routes",
+            "Description": "divine-router: bypass cache for exact mobile API routes (part 1)",
             "Enabled": True,
             "ActionType": 3,  # OverrideCacheTime
             "ActionParameter1": "0",
@@ -325,6 +416,21 @@ def configure_api_pull_zone(
                         "*://*/v1/minor-review-cases/greenlight",
                         "*://*/v1/minor-review-cases/greenlight?*",
                         "*://*/v1/minor-review-cases/*/parent-contact",
+                    ],
+                },
+            ],
+        },
+        {
+            "Description": "divine-router: bypass cache for exact mobile API routes (part 2)",
+            "Enabled": True,
+            "ActionType": 3,  # OverrideCacheTime
+            "ActionParameter1": "0",
+            "TriggerMatchingType": 0,  # MatchAny
+            "Triggers": [
+                {
+                    "Type": 0,  # Url
+                    "PatternMatchingType": 0,  # MatchAny
+                    "PatternMatches": [
                         "*://*/v1/minor-review-cases/*/parent-contact?*",
                         "*://*/v1/minor-review-cases/*/parent-consent",
                         "*://*/v1/minor-review-cases/*/parent-consent?*",
@@ -335,7 +441,7 @@ def configure_api_pull_zone(
             ],
         },
         {
-            "Description": "divine-router: bypass cache for short links (/l)",
+            "Description": "divine-router: bypass cache for short links (/l apex)",
             "Enabled": True,
             "ActionType": 3,  # OverrideCacheTime
             "ActionParameter1": "0",
@@ -348,6 +454,21 @@ def configure_api_pull_zone(
                         "*://divine.video/l",
                         "*://divine.video/l?*",
                         "*://divine.video/l/*",
+                    ],
+                },
+            ],
+        },
+        {
+            "Description": "divine-router: bypass cache for short links (/l www)",
+            "Enabled": True,
+            "ActionType": 3,  # OverrideCacheTime
+            "ActionParameter1": "0",
+            "TriggerMatchingType": 0,  # MatchAny
+            "Triggers": [
+                {
+                    "Type": 0,  # Url
+                    "PatternMatchingType": 0,  # MatchAny
+                    "PatternMatches": [
                         "*://www.divine.video/l",
                         "*://www.divine.video/l?*",
                         "*://www.divine.video/l/*",
@@ -356,7 +477,7 @@ def configure_api_pull_zone(
             ],
         },
         {
-            "Description": "divine-router: bypass cache for short links (/api/links)",
+            "Description": "divine-router: bypass cache for short links (/api/links apex)",
             "Enabled": True,
             "ActionType": 3,  # OverrideCacheTime
             "ActionParameter1": "0",
@@ -369,6 +490,21 @@ def configure_api_pull_zone(
                         "*://divine.video/api/links",
                         "*://divine.video/api/links?*",
                         "*://divine.video/api/links/*",
+                    ],
+                },
+            ],
+        },
+        {
+            "Description": "divine-router: bypass cache for short links (/api/links www)",
+            "Enabled": True,
+            "ActionType": 3,  # OverrideCacheTime
+            "ActionParameter1": "0",
+            "TriggerMatchingType": 0,  # MatchAny
+            "Triggers": [
+                {
+                    "Type": 0,  # Url
+                    "PatternMatchingType": 0,  # MatchAny
+                    "PatternMatches": [
                         "*://www.divine.video/api/links",
                         "*://www.divine.video/api/links?*",
                         "*://www.divine.video/api/links/*",
@@ -454,12 +590,17 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     ap.add_argument("--note", default="deploy from divine-router", help="Release note")
     args = ap.parse_args(argv)
+    if args.mode == "standalone" and (args.hostname or args.load_free_cert):
+        ap.error("custom Pull Zone hostnames require --mode middleware")
 
     bundle_path = Path(args.bundle)
     if not bundle_path.exists():
         print(f"error: bundle not found: {bundle_path}", file=sys.stderr)
         return 2
     code = bundle_path.read_text(encoding="utf-8")
+    if args.mode == "middleware" and not re.search(r"\.onClientRequest\s*\(", code):
+        print("error: middleware bundle has no client hook; rebuild with deno task bundle:middleware", file=sys.stderr)
+        return 2
     env_vars = dict(args.env or [])
 
     client = BunnyClient(load_api_key())
@@ -470,7 +611,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         payload: Dict[str, Any] = {
             "Name": args.name,
             "ScriptType": script_type,
-            "CreateLinkedPullZone": args.mode == "standalone",
+            "CreateLinkedPullZone": False,
         }
         script = client.request("POST", "/compute/script", payload)
         print(f"Created Edge Script id={script['Id']} name={script['Name']} type={script.get('ScriptType')}")
@@ -487,18 +628,33 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Reusing Edge Script id={script['Id']} name={script['Name']} type={actual_type}")
 
     script_id = int(script["Id"])
+    details = client.request("GET", f"/compute/script/{script_id}")
+    linked = details.get("LinkedPullZones") or []
+    if args.mode == "standalone" and linked:
+        print("error: use middleware for hosted Pull Zones or an unlinked standalone script for dashboard preview", file=sys.stderr)
+        return 2
+    if len(linked) > 1:
+        # Publishing changes every linked zone, but this command manages just one.
+        print("error: use a separate middleware script for each Pull Zone", file=sys.stderr)
+        return 2
     upsert_env_vars(client, script_id, env_vars)
     client.request("POST", f"/compute/script/{script_id}/code", {"Code": code})
     client.request("POST", f"/compute/script/{script_id}/publish", {"Note": args.note})
     script = client.request("GET", f"/compute/script/{script_id}")
+    if args.mode == "standalone":
+        print(f"Published standalone Edge Script id={script_id} for dashboard preview")
+        return 0
     print(f"Published Edge Script id={script_id} defaultHostname={script.get('DefaultHostname')}")
 
     pull_zone_id: Optional[int] = None
     linked = script.get("LinkedPullZones") or []
+    if len(linked) > 1:
+        print("error: multiple Pull Zones are linked after publish; pre-cache configuration is unverified", file=sys.stderr)
+        return 2
     if linked:
         pull_zone_id = int(linked[0]["Id"])
 
-    if args.mode == "middleware" and pull_zone_id is None:
+    if pull_zone_id is None:
         pz = find_pull_zone_by_name(client, args.name)
         if pz is None:
             pz = client.request(
@@ -514,46 +670,45 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"Created Pull Zone id={pz['Id']} name={pz['Name']}")
         pull_zone_id = int(pz["Id"])
 
-    if pull_zone_id is not None:
-        pz = configure_api_pull_zone(
-            client,
-            pull_zone_id,
-            middleware_script_id=script_id if args.mode == "middleware" else None,
-        )
-        existing_hostnames = {h.get("Value") for h in (pz.get("Hostnames") or [])}
-        for hostname in args.hostname or []:
-            if hostname not in existing_hostnames:
-                client.request("POST", f"/pullzone/{pull_zone_id}/addHostname", {"Hostname": hostname})
-                print(f"Added custom hostname {hostname} to Pull Zone {pull_zone_id}")
-            if args.load_free_cert:
-                encoded_host = urllib.parse.quote(hostname, safe="")
-                client.request("GET", f"/pullzone/loadFreeCertificate?hostname={encoded_host}")
-                client.request(
-                    "POST",
-                    f"/pullzone/{pull_zone_id}/setForceSSL",
-                    {"Hostname": hostname, "ForceSSL": True},
-                )
-                print(f"Loaded free TLS cert and enabled ForceSSL for {hostname}")
-        if args.hostname:
-            pz = client.request("GET", f"/pullzone/{pull_zone_id}")
-        hostnames = [h.get("Value") for h in (pz.get("Hostnames") or [])]
-        print(
-            json.dumps(
-                {
-                    "script_id": script_id,
-                    "script_name": args.name,
-                    "mode": args.mode,
-                    "default_hostname": script.get("DefaultHostname"),
-                    "pull_zone_id": pull_zone_id,
-                    "pull_zone_hostnames": hostnames,
-                    "stale_while_updating": pz.get("UseStaleWhileUpdating"),
-                    "stale_while_offline": pz.get("UseStaleWhileOffline"),
-                    "request_coalescing": pz.get("EnableRequestCoalescing"),
-                    "edge_rules_count": len(pz.get("EdgeRules") or []),
-                },
-                indent=2,
+    try:
+        pz = configure_api_pull_zone(client, pull_zone_id, middleware_script_id=script_id)
+    except RuntimeError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
+    existing_hostnames = {h.get("Value") for h in (pz.get("Hostnames") or [])}
+    for hostname in args.hostname or []:
+        if hostname not in existing_hostnames:
+            client.request("POST", f"/pullzone/{pull_zone_id}/addHostname", {"Hostname": hostname})
+            print(f"Added custom hostname {hostname} to Pull Zone {pull_zone_id}")
+        if args.load_free_cert:
+            encoded_host = urllib.parse.quote(hostname, safe="")
+            client.request("GET", f"/pullzone/loadFreeCertificate?hostname={encoded_host}")
+            client.request(
+                "POST",
+                f"/pullzone/{pull_zone_id}/setForceSSL",
+                {"Hostname": hostname, "ForceSSL": True},
             )
+            print(f"Loaded free TLS cert and enabled ForceSSL for {hostname}")
+    if args.hostname:
+        pz = client.request("GET", f"/pullzone/{pull_zone_id}")
+    hostnames = [h.get("Value") for h in (pz.get("Hostnames") or [])]
+    print(
+        json.dumps(
+            {
+                "script_id": script_id,
+                "script_name": args.name,
+                "mode": args.mode,
+                "default_hostname": script.get("DefaultHostname"),
+                "pull_zone_id": pull_zone_id,
+                "pull_zone_hostnames": hostnames,
+                "stale_while_updating": pz.get("UseStaleWhileUpdating"),
+                "stale_while_offline": pz.get("UseStaleWhileOffline"),
+                "request_coalescing": pz.get("EnableRequestCoalescing"),
+                "edge_rules_count": len(pz.get("EdgeRules") or []),
+            },
+            indent=2,
         )
+    )
 
     return 0
 

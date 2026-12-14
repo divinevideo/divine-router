@@ -4,13 +4,17 @@
 import {
   applyPassthroughHeaders,
   backendHostFor,
+  blockedScraperResponse,
   buildAtprotoDidResponse,
   buildNip05Response,
   buildUsernameNotFoundResponse,
   buildWebFingerJrd,
   candidateCacheAction,
+  classifyClientClass,
+  CLIENT_CLASS_HEADER,
   EDGE_STALE_IF_ERROR_SECS,
   isStrictTvApiRequest,
+  isUncacheablePaymentApiRoute,
   MAIN_BACKEND,
   MAIN_BACKEND_HOST,
   normalizedAcceptEncoding,
@@ -21,6 +25,7 @@ import {
   passthroughHeaders,
   retiredSystemResponse,
   routeDecisionFor,
+  shouldBlockScraperForHost,
   shouldNormalizeAcceptEncoding,
   staleIfErrorOverrideSecs,
   STRICT_TV_MAX_AGE_SECS,
@@ -59,8 +64,8 @@ export interface RouterConfig {
   fetcher?: typeof fetch;
   /**
    * Whether `fetcher` transparently decodes gzip/br response bodies (Deno's
-   * fetch does, and keeps Content-Encoding). Defaults to true. Standalone mode
-   * only; Pull Zone origin fetches are made by Bunny, not by this script.
+   * fetch does, and keeps Content-Encoding). Defaults to true for standalone
+   * requests and direct fetches from the pre-cache hook.
    */
   fetchDecodesBodies?: boolean;
   /**
@@ -144,6 +149,10 @@ function buildUpstreamHeaders(
   if (strictTv) {
     headers.delete(STRICT_TV_POLICY_HEADER);
   }
+  headers.delete(CLIENT_CLASS_HEADER);
+  if (backend === MAIN_BACKEND) {
+    headers.set(CLIENT_CLASS_HEADER, classifyClientClass(incoming.headers.get("user-agent")));
+  }
 
   if (shouldNormalizeAcceptEncoding(cacheMode, backend, originalHost, path)) {
     const rawAe = headers.get("accept-encoding");
@@ -215,6 +224,40 @@ function replaceOrAppendStaleIfError(headerValue: string, seconds: number): stri
   return replaceOrAppendDirective(headerValue, "stale-if-error", seconds);
 }
 
+function hasUnsupportedSharedCacheVary(headers: Headers): boolean {
+  const vary = headers.get("vary");
+  if (!vary) return false;
+  return vary
+    .split(",")
+    .map((part) => part.trim().toLowerCase())
+    .some((name) => name === "*" || name === CLIENT_CLASS_HEADER || name === "user-agent");
+}
+
+function hasPrivateCacheDirective(cacheControl: string): boolean {
+  return cacheControl
+    .split(",")
+    .some((part) => part.split("=")[0].trim().toLowerCase() === "private");
+}
+
+function uncacheableResponse(response: Response, headers: Headers, cacheControl: string): Response {
+  headers.set("cdn-cache-control", "no-store");
+  headers.set("cache-control", cacheControl);
+  headers.delete("surrogate-control");
+  headers.delete("surrogate-key");
+  headers.delete("cdn-tag");
+  headers.delete("expires");
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+function protectProfileCacheVariant(response: Response): Response {
+  if (!hasUnsupportedSharedCacheVary(response.headers)) return response;
+  return uncacheableResponse(response, new Headers(response.headers), "private, no-store");
+}
+
 /**
  * Applies divine-router's cache contract onto a proxied origin Response so a
  * fronting Bunny Pull Zone (or downstream cache) mirrors Fastly Compute's
@@ -230,14 +273,13 @@ export function applyResponseCachePolicy(
   if (cacheMode.kind === "Pass") {
     // Unconditionally prevent fronting Bunny Pull Zones and downstream caches
     // from caching pass routes, even if the origin emitted Cache-Control: public.
-    headers.set("cdn-cache-control", "no-store");
-    headers.set("cache-control", options.hasAuthorization ? "private, no-store" : "no-store");
-    headers.delete("surrogate-control");
-    return new Response(response.body, {
-      status: response.status,
-      statusText: response.statusText,
+    const existingCc = headers.get("cache-control") ?? "";
+    const isPrivate = Boolean(options.hasAuthorization) || hasPrivateCacheDirective(existingCc);
+    return uncacheableResponse(
+      response,
       headers,
-    });
+      isPrivate ? "private, no-store" : "no-store",
+    );
   }
 
   const { hasSurrogateControl, ttlSecs, isExplicitlyUncacheable } =
@@ -245,23 +287,21 @@ export function applyResponseCachePolicy(
   const edgeControl = headers.get("cdn-cache-control");
 
   const setsCookie = headers.has("set-cookie");
-  if (isExplicitlyUncacheable || setsCookie) {
+  const variesOnClientClass = hasUnsupportedSharedCacheVary(headers);
+  if (isExplicitlyUncacheable || setsCookie || variesOnClientClass) {
     // Never upgrade an origin private/no-store/no-cache response to publicly cacheable,
     // and ensure Cache-Control itself is uncacheable even if only Surrogate-Control was.
-    // Do not rely on a cache understanding CDN-Cache-Control to protect a cookie.
-    headers.set("cdn-cache-control", "no-store");
+    // Bunny Pull Zones ignore origin Vary headers, so responses varying on
+    // X-Divine-Client-Class, User-Agent, or * must not enter the shared edge cache
+    // (otherwise a crawler's OG HTML could be served to browsers or vice versa).
     const existingCc = headers.get("cache-control") ?? "";
-    const needsClientNoStore = setsCookie ||
+    const needsClientNoStore = setsCookie || variesOnClientClass ||
       !/\b(?:private|no-store|no-cache)\b/i.test(existingCc);
-    if (needsClientNoStore) {
-      headers.set("cache-control", "no-store");
-    }
-    headers.delete("surrogate-control");
-    return new Response(response.body, {
-      status: response.status,
-      statusText: response.statusText,
+    return uncacheableResponse(
+      response,
       headers,
-    });
+      variesOnClientClass ? "private, no-store" : needsClientNoStore ? "no-store" : existingCc,
+    );
   }
 
   const isServerError = response.status >= 500 && response.status <= 599;
@@ -421,6 +461,7 @@ async function handleUsernameRequest(
     headers.delete("upgrade");
     headers.set("host", MAIN_BACKEND_HOST);
     headers.set("x-original-host", originalHost);
+    headers.set(CLIENT_CLASS_HEADER, classifyClientClass(request.headers.get("user-agent")));
     const targetUrl = upstreamUrlFor(MAIN_BACKEND, url, config);
     const method = request.method.toUpperCase();
     const profileResponse = await fetcher(targetUrl, {
@@ -429,7 +470,9 @@ async function handleUsernameRequest(
       body: method !== "GET" && method !== "HEAD" ? request.body : undefined,
       redirect: "manual",
     });
-    return withDecodedBodyHeaders(profileResponse, headers.get("accept-encoding"), config);
+    return protectProfileCacheVariant(
+      withDecodedBodyHeaders(profileResponse, headers.get("accept-encoding"), config),
+    );
   }
 
   return buildUsernameNotFoundResponse(username);
@@ -544,6 +587,10 @@ export function createRouterHandler(
     const method = request.method.toUpperCase();
     const path = url.pathname;
 
+    if (shouldBlockScraperForHost(originalHost, method, path, request.headers.get("user-agent"))) {
+      return blockedScraperResponse();
+    }
+
     const decision = routeDecisionFor(originalHost, method, path);
     switch (decision.kind) {
       case "RetiredSystem":
@@ -629,15 +676,6 @@ export function createRouterHandler(
 }
 
 /**
- * Pull Zone middleware hooks for running in Bunny Pull Zone Middleware mode
- * (cache HITs bypass Edge Scripting completely for $0 script compute).
- *
- * - `onOriginRequest`: handles synthetic responses (410/WebFinger/NIP-05/ATProto)
- *   and rewrites origin URL + trusted forwarding headers + Accept-Encoding.
- * - `onOriginResponse`: stamps fallback 30s TTL / pass no-store cache directives
- *   before Bunny stores the response in its edge cache.
- */
-/**
  * Marks origin requests this middleware built. `onOriginResponse` trusts the
  * router-set X-Original-Host only when the marker carries this isolate's
  * random token, so a client-supplied X-Original-Host is never trusted even if
@@ -648,6 +686,24 @@ export const ROUTER_HOP_HEADER = "x-divine-router-hop";
 export function createPullZoneMiddleware(config: RouterConfig = {}) {
   const store = config.usernameStore ?? new NullUsernameStore();
   const hopToken = config.hopToken || crypto.randomUUID();
+  const proxy = createRouterHandler(config);
+
+  const onClientRequest = async ({ request }: { request: Request }): Promise<Request | Response> => {
+    const path = new URL(request.url).pathname;
+    if (!isUncacheablePaymentApiRoute(resolvePublicHost(request, config), path)) return request;
+
+    // Returning a response here skips the cache lookup, stale fallback and
+    // origin coalescing. Use the same parsed URL and proxy as standalone mode.
+    try {
+      return await proxy(request);
+    } catch {
+      return applyResponseCachePolicy(
+        new Response(null, { status: 503 }),
+        { kind: "Pass" },
+        { hasAuthorization: request.headers.has("authorization") },
+      );
+    }
+  };
 
   const onOriginRequest = async (ctx: { request: Request }): Promise<Request | Response> => {
     const request = ctx.request;
@@ -656,6 +712,10 @@ export function createPullZoneMiddleware(config: RouterConfig = {}) {
     const originalProto = resolveRequestProto(request);
     const method = request.method.toUpperCase();
     const path = url.pathname;
+
+    if (shouldBlockScraperForHost(originalHost, method, path, request.headers.get("user-agent"))) {
+      return blockedScraperResponse();
+    }
 
     const decision = routeDecisionFor(originalHost, method, path);
     if (decision.kind === "RetiredSystem") {
@@ -691,6 +751,7 @@ export function createPullZoneMiddleware(config: RouterConfig = {}) {
       headers.delete("upgrade");
       headers.set("host", MAIN_BACKEND_HOST);
       headers.set("x-original-host", originalHost);
+      headers.set(CLIENT_CLASS_HEADER, classifyClientClass(request.headers.get("user-agent")));
       headers.set(ROUTER_HOP_HEADER, hopToken);
       return new Request(upstreamUrlFor(MAIN_BACKEND, url, config), {
         method,
@@ -810,6 +871,9 @@ export function createPullZoneMiddleware(config: RouterConfig = {}) {
         applyResponseCachePolicy(ctx.response, { kind: "Pass" }, { hasAuthorization }),
       );
     }
+    if (decision.kind === "Username") {
+      return Promise.resolve(protectProfileCacheVariant(ctx.response));
+    }
     if (decision.kind !== "Passthrough") {
       return Promise.resolve(ctx.response);
     }
@@ -827,5 +891,5 @@ export function createPullZoneMiddleware(config: RouterConfig = {}) {
     );
   };
 
-  return { onOriginRequest, onOriginResponse };
+  return { onClientRequest, onOriginRequest, onOriginResponse };
 }

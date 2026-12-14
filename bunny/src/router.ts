@@ -10,6 +10,7 @@ export const MOBILE_API_BACKEND = "mobile_api" as const;
 export const SOUND_PROXY_BACKEND = "sound_proxy" as const;
 export const ACTIVITYPUB_BACKEND = "activitypub_gateway" as const;
 export const SHORTENER_BACKEND = "link_shortener" as const;
+export const NAME_SERVER_BACKEND = "name_server" as const;
 
 export type BackendName =
   | typeof MAIN_BACKEND
@@ -20,7 +21,8 @@ export type BackendName =
   | typeof MOBILE_API_BACKEND
   | typeof SOUND_PROXY_BACKEND
   | typeof ACTIVITYPUB_BACKEND
-  | typeof SHORTENER_BACKEND;
+  | typeof SHORTENER_BACKEND
+  | typeof NAME_SERVER_BACKEND;
 
 export const MAIN_BACKEND_HOST = "inherently-ethical-gelding.edgecompute.app";
 export const BLOSSOM_BACKEND_HOST = "separately-robust-roughy.edgecompute.app";
@@ -31,8 +33,10 @@ export const MOBILE_API_BACKEND_HOST = "api-relay-prod.divine.video";
 export const SOUND_PROXY_BACKEND_HOST = "sounds.divine.video";
 export const ACTIVITYPUB_BACKEND_HOST = "divine-activity-pub.protestnet.workers.dev";
 export const SHORTENER_BACKEND_HOST = "vaguely-robust-ant.edgecompute.app";
+export const NAME_SERVER_BACKEND_HOST = "names.divine.video";
 
 export const CANONICAL_API_HOST = "api.divine.video";
+export const CANONICAL_LNURLP_HOST = "divine.video";
 export const CANONICAL_WEBFINGER_DOMAIN = "divine.video";
 export const STRICT_TV_POLICY_HEADER = "x-divine-tv-policy";
 export const STRICT_TV_POLICY = "strict-v1";
@@ -172,6 +176,43 @@ export function isShortLinkRoute(host: string, path: string): boolean {
   );
 }
 
+export function isLnurlpPath(path: string): boolean {
+  const prefix = "/.well-known/lnurlp/";
+  if (!path.startsWith(prefix)) {
+    return false;
+  }
+  const rawName = path.slice(prefix.length);
+  if (rawName.length === 0 || rawName.includes("/")) {
+    return false;
+  }
+  const decoded = decodeApiPath(rawName);
+  if (
+    decoded.length === 0 ||
+    decoded === "." ||
+    decoded === ".." ||
+    decoded.includes("/") ||
+    decoded.includes("\\")
+  ) {
+    return false;
+  }
+  for (let i = 0; i < decoded.length; i++) {
+    const code = decoded.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function isLnurlpRoute(host: string, method: string, path: string): boolean {
+  const hostname = stripPort(host).toLowerCase();
+  return (
+    hostname === CANONICAL_LNURLP_HOST &&
+    (method === "GET" || method === "HEAD") &&
+    isLnurlpPath(path)
+  );
+}
+
 function isMinorReviewCaseActionPath(path: string, action: string): boolean {
   const prefix = "/v1/minor-review-cases/";
   if (!path.startsWith(prefix) || !path.endsWith(action)) {
@@ -292,6 +333,8 @@ export function backendHostFor(backend: BackendName | string): string {
       return ACTIVITYPUB_BACKEND_HOST;
     case SHORTENER_BACKEND:
       return SHORTENER_BACKEND_HOST;
+    case NAME_SERVER_BACKEND:
+      return NAME_SERVER_BACKEND_HOST;
     default:
       return MAIN_BACKEND_HOST;
   }
@@ -304,6 +347,10 @@ export function routeDecisionFor(host: string, method: string, path: string): Ro
 
   if (isShortLinkRoute(host, path)) {
     return { kind: "Passthrough", backend: SHORTENER_BACKEND };
+  }
+
+  if (isLnurlpRoute(host, method, path)) {
+    return { kind: "Passthrough", backend: NAME_SERVER_BACKEND };
   }
 
   const hostnameOnly = stripPort(host);
@@ -376,6 +423,21 @@ export function isRssFeedPath(path: string): boolean {
   return path.startsWith("/feed/");
 }
 
+export function isUserNutzapInfoPath(path: string): boolean {
+  const rawKind = /^\/api\/users\/[^/]+\/events\/([^/]+)$/.exec(path)?.[1];
+  if (!rawKind) {
+    return false;
+  }
+  return /^\+?0*10019$/.test(decodeApiPath(rawKind));
+}
+
+export function isUncacheablePaymentApiRoute(host: string, path: string): boolean {
+  if (!isUserNutzapInfoPath(path)) return false;
+  const classified = classifyHost(host);
+  const isApiHost = classified.kind === "System" && classified.subdomain === "api";
+  return isApiHost || isCandidateHost(host);
+}
+
 export function apiCachePolicy(
   host: string,
   method: string,
@@ -385,7 +447,10 @@ export function apiCachePolicy(
 ): ApiCachePolicy {
   const classified = classifyHost(host);
   const isApiHost = classified.kind === "System" && classified.subdomain === "api";
-  const isCacheableApiPath = path.startsWith("/api/") && !path.startsWith("/api/docs");
+  const isCacheableApiPath =
+    path.startsWith("/api/") &&
+    !path.startsWith("/api/docs") &&
+    !isUserNutzapInfoPath(path);
 
   if (
     !isApiHost ||
@@ -416,6 +481,8 @@ export function honorsOriginStaleIfError(
     method.toUpperCase() === "GET" &&
     !hasAuthorization &&
     !isWebsocketUpgrade &&
+    // The origin enforces an hourly batch expiry for this paginated feed.
+    path !== "/api/videos/recent-restorations" &&
     (policy.cacheable || isRssFeedPath(path))
   );
 }
@@ -442,7 +509,8 @@ export function passthroughCacheMode(
   if (
     backend === MOBILE_API_BACKEND ||
     backend === SOUND_PROXY_BACKEND ||
-    backend === SHORTENER_BACKEND
+    backend === SHORTENER_BACKEND ||
+    backend === NAME_SERVER_BACKEND
   ) {
     return { kind: "Pass" };
   }
@@ -1051,4 +1119,204 @@ export function strictTvUnavailableResponse(): Response {
     503,
     '{"error":"Strict content check unavailable"}',
   );
+}
+
+export const CLIENT_CLASS_HEADER = "x-divine-client-class";
+
+export type ClientClass = "browser" | "search" | "social";
+
+const SEARCH_CRAWLER_PATTERNS: readonly string[] = [
+  "googlebot",
+  "bingbot",
+  "yandexbot",
+  "duckduckbot",
+  "baiduspider",
+  "applebot",
+];
+
+const SOCIAL_CRAWLER_PATTERNS: readonly string[] = [
+  "facebookexternalhit",
+  "twitterbot",
+  "linkedinbot",
+  "slackbot",
+  "discordbot",
+  "telegrambot",
+  "whatsapp",
+  "signal",
+  "embedly",
+  "quora link preview",
+  "showyoubot",
+  "outbrain",
+  "pinterestbot",
+  "pinterest/0.",
+  "vkshare",
+  "w3c_validator",
+  "facebot",
+  "ia_archiver",
+];
+
+/**
+ * Mirrors `classify_client_class` in `src/main.rs`: search engines take precedence
+ * over social preview crawlers so `divine-web` can vary on coarse client class.
+ */
+export function classifyClientClass(userAgent: string | null | undefined): ClientClass {
+  if (!userAgent) return "browser";
+  const normalized = userAgent.toLowerCase();
+  if (SEARCH_CRAWLER_PATTERNS.some((p) => normalized.includes(p))) return "search";
+  if (SOCIAL_CRAWLER_PATTERNS.some((p) => normalized.includes(p))) return "social";
+  return "browser";
+}
+
+const BLOCKED_SCRAPER_USER_AGENTS: readonly string[] = [
+  "gptbot",
+  "claudebot",
+  "anthropic-ai",
+  "bytespider",
+  "amazonbot",
+  "meta-externalagent",
+  "facebookbot",
+  "googleother",
+  "googleother-image",
+  "googleother-video",
+  "ccbot",
+  "petalbot",
+  "semrushbot",
+  "ahrefsbot",
+  "mj12bot",
+  "dotbot",
+  "dataforseobot",
+  "blexbot",
+  "diffbot",
+  "applebot-extended",
+  "scrapy",
+  "imagesiftbot",
+  "youbot",
+  "cohere-ai",
+  "cohere-training-data-crawler",
+  "ai2bot",
+  "ai2bot-dolma",
+  "timpibot",
+  "omgilibot",
+  "webzio-extended",
+  "deepseekbot",
+  "pangubot",
+];
+
+const ASSISTANT_GUIDE_ONLY_USER_AGENTS: readonly string[] = [
+  "chatgpt-user",
+  "oai-searchbot",
+  "claude-web",
+  "claude-user",
+  "claude-searchbot",
+  "meta-externalfetcher",
+  "perplexitybot",
+];
+
+const STATIC_PUBLIC_INFO_PATHS: ReadonlySet<string> = new Set([
+  // Legal and compliance
+  "/safety",
+  "/terms",
+  "/privacy",
+  "/dmca",
+  "/delete-account",
+  // About, press, and news (301 redirects to about.divine.video)
+  "/about",
+  "/press",
+  "/news",
+  "/media-resources",
+  "/news/vine-revisited",
+  // Product descriptions, help, FAQ, and family guides
+  "/faq",
+  "/services",
+  "/support",
+  "/authenticity",
+  "/human-created",
+  "/proofmode",
+  "/open-source",
+  "/kids",
+  "/age-review",
+  "/download",
+  "/exit",
+  "/account-portability",
+  "/get-embed",
+  "/merch",
+  "/supporters",
+  "/family",
+  "/family/talking-to-your-teen",
+  "/family/media-plan",
+  "/family/when-something-goes-wrong",
+  "/family/safety-tools",
+]);
+
+function userAgentMatchesAnyToken(userAgent: string, tokens: readonly string[]): boolean {
+  const segments = userAgent.split(/[^A-Za-z0-9_-]+/).filter((s) => s.length > 0);
+  return segments.some((seg) => {
+    const lower = seg.toLowerCase();
+    return tokens.includes(lower);
+  });
+}
+
+function isOwnedWebHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  const bare = lower.startsWith("www.") ? lower.slice(4) : lower;
+  return isOwnedApexDomain(bare);
+}
+
+function isStaticPublicInfoPath(path: string): boolean {
+  const normalized = path.length > 1 && path.endsWith("/") ? path.slice(0, -1) : path;
+  return STATIC_PUBLIC_INFO_PATHS.has(normalized);
+}
+
+function isScraperExemptPath(host: string, path: string): boolean {
+  if (path.split("/").some((segment) => segment === "..")) {
+    return false;
+  }
+  const hostname = host.split(":")[0] ?? host;
+  return (
+    path.startsWith("/.well-known/") ||
+    (path === "/robots.txt" && classifyHost(host).kind !== "Username") ||
+    (isOwnedApexDomain(hostname) && isActivityPubPath(path)) ||
+    (isOwnedWebHost(hostname) && isStaticPublicInfoPath(path))
+  );
+}
+
+function isAssistantGuideRequest(method: string, path: string): boolean {
+  const upper = method.toUpperCase();
+  return path === "/llms.txt" && (upper === "GET" || upper === "HEAD");
+}
+
+/**
+ * Mirrors `should_block_scraper_for_host` in `src/main.rs` (PRs #39, #46, #49).
+ */
+export function shouldBlockScraperForHost(
+  host: string,
+  method: string,
+  path: string,
+  userAgent: string | null | undefined,
+): boolean {
+  if (method.toUpperCase() === "OPTIONS" || isScraperExemptPath(host, path)) {
+    return false;
+  }
+  if (!userAgent) {
+    return false;
+  }
+  if (userAgentMatchesAnyToken(userAgent, BLOCKED_SCRAPER_USER_AGENTS)) {
+    return true;
+  }
+  if (userAgentMatchesAnyToken(userAgent, ASSISTANT_GUIDE_ONLY_USER_AGENTS)) {
+    return !isAssistantGuideRequest(method, path) || classifyHost(host).kind === "Username";
+  }
+  return false;
+}
+
+export function blockedScraperResponse(): Response {
+  return new Response("Forbidden\n", {
+    status: 403,
+    headers: {
+      "content-type": "text/plain; charset=utf-8",
+      "cache-control": "private, no-store",
+      "cdn-cache-control": "no-store",
+      vary: "User-Agent",
+    },
+  });
 }
