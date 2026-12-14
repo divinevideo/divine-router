@@ -72,7 +72,7 @@ class DeployBunnyTests(unittest.TestCase):
 
     def test_pull_zone_cache_key_varies_on_public_hostname(self):
         client = FakeClient()
-        deploy_bunny.configure_api_pull_zone(client, 7)
+        deploy_bunny.configure_api_pull_zone(client, 7, middleware_script_id=1)
         settings = next(body for method, path, body in client.calls if method == "POST" and path == "/pullzone/7")
         # Origin requests share one rewritten Host, so the public hostname must stay in the key.
         self.assertIs(settings["EnableHostnameVary"], True)
