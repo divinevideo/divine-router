@@ -811,10 +811,15 @@ fn forward_to_shared_backend(
     headers: PassthroughHeaders<'_>,
     backend: &str,
     isolate_cache: bool,
+    encoding_policy: Option<AcceptEncodingPolicy>,
 ) {
     if isolate_cache {
         let key = shared_backend_cache_key(headers.original_host, backend, req.cache_url());
         req.override_cache_key(key);
+    }
+    apply_passthrough_request_headers(req, backend, headers, encoding_policy);
+}
+
 fn is_websocket_upgrade(req: &impl PassthroughHeaderTarget) -> bool {
     req.header_values(header::UPGRADE)
         .filter_map(|value| value.to_str().ok())
@@ -867,11 +872,14 @@ fn apply_passthrough_request_headers(
 fn forward_profile_to_main_backend(
     req: &mut (impl PassthroughHeaderTarget + SharedBackendCacheTarget),
     original_host: &str,
+    scheme: &str,
+    encoding_policy: Option<AcceptEncodingPolicy>,
 ) {
     let key = shared_backend_cache_key(original_host, MAIN_BACKEND, req.cache_url());
     req.override_cache_key(key);
-    req.overwrite_header("host", MAIN_BACKEND_HOST);
-    req.overwrite_header("x-original-host", original_host);
+    apply_profile_request_headers(req, original_host, scheme, encoding_policy);
+}
+
 fn web_cache_vary<'a>(vary: impl Iterator<Item = &'a str>) -> Option<Vec<HeaderName>> {
     let mut headers = vary
         .map(str::parse::<HeaderName>)
@@ -1659,24 +1667,6 @@ fn passthrough(req: Request, backend: &str, original_host: &str) -> Result<Respo
         }
     }
 
-    if should_normalize_accept_encoding(cache_mode, backend, original_host, &path) {
-        let normalized = req
-            .get_header_str(header::ACCEPT_ENCODING)
-            .and_then(normalized_accept_encoding);
-        match normalized {
-            Some(encoding) => req.set_header(header::ACCEPT_ENCODING, encoding),
-            None => {
-                req.remove_header(header::ACCEPT_ENCODING);
-            }
-        }
-    }
-
-    forward_to_shared_backend(
-        &mut req,
-        headers,
-        backend,
-        needs_shared_backend_cache_key(cache_mode, strict_tv),
-    );
     let encoding_policy = accept_encoding_policy(
         cache_mode,
         backend,
@@ -1684,7 +1674,13 @@ fn passthrough(req: Request, backend: &str, original_host: &str) -> Result<Respo
         req.get_method_str(),
         &path,
     );
-    apply_passthrough_request_headers(&mut req, backend, headers, encoding_policy);
+    forward_to_shared_backend(
+        &mut req,
+        headers,
+        backend,
+        needs_shared_backend_cache_key(cache_mode, strict_tv),
+        encoding_policy,
+    );
     let mut response = match req.send(backend) {
         Ok(response) => response,
         Err(error) if strict_tv => {
@@ -1972,11 +1968,10 @@ fn serve_profile(_username: &str, _data: &UsernameData, req: Request) -> Result<
         "https"
     };
     let mut req = req;
-    forward_profile_to_main_backend(&mut req, &original_host);
     if encoding_policy.is_some() {
         configure_web_cache_variants(&mut req);
     }
-    apply_profile_request_headers(&mut req, &original_host, scheme, encoding_policy);
+    forward_profile_to_main_backend(&mut req, &original_host, scheme, encoding_policy);
     Ok(req.send(MAIN_BACKEND)?)
 }
 
@@ -3657,7 +3652,7 @@ mod tests {
     #[derive(Default)]
     struct ForwardRecorder {
         url: Option<Url>,
-        headers: Vec<(&'static str, String)>,
+        headers: http::HeaderMap,
         cache_key: Option<[u8; 32]>,
     }
 
@@ -3670,17 +3665,22 @@ mod tests {
         }
 
         fn header(&self, name: &str) -> Option<&str> {
-            self.headers
-                .iter()
-                .rev()
-                .find(|(key, _)| *key == name)
-                .map(|(_, value)| value.as_str())
+            self.headers.get(name).and_then(|value| value.to_str().ok())
         }
     }
 
     impl PassthroughHeaderTarget for ForwardRecorder {
+        fn header_values(&self, name: HeaderName) -> impl Iterator<Item = &HeaderValue> {
+            self.headers.get_all(name).iter()
+        }
+
         fn overwrite_header(&mut self, name: &'static str, value: &str) {
-            self.headers.push((name, value.to_string()));
+            self.headers
+                .insert(name, HeaderValue::from_str(value).unwrap());
+        }
+
+        fn remove_header_by_name(&mut self, name: &'static str) {
+            self.headers.remove(name);
         }
     }
 
@@ -3704,6 +3704,7 @@ mod tests {
             headers,
             MAIN_BACKEND,
             needs_shared_backend_cache_key(mode, false),
+            accept_encoding_policy(mode, MAIN_BACKEND, public_host, "GET", &path),
         );
         req
     }
@@ -3712,7 +3713,12 @@ mod tests {
     fn forwarded_apex_and_profile_requests_do_not_share_a_cache_key() {
         let apex = forward_passthrough("divine.video", "https://divine.video/");
         let mut profile = ForwardRecorder::new("https://alice.divine.video/");
-        forward_profile_to_main_backend(&mut profile, "alice.divine.video");
+        forward_profile_to_main_backend(
+            &mut profile,
+            "alice.divine.video",
+            "https",
+            profile_accept_encoding_policy("GET", false),
+        );
 
         // Same backend Host and path, which Fastly's default key would merge.
         assert_eq!(apex.header("host"), Some(MAIN_BACKEND_HOST));
@@ -3721,6 +3727,11 @@ mod tests {
             profile.header("x-original-host"),
             Some("alice.divine.video")
         );
+        // The same step also sets the trusted headers for both routes.
+        for req in [&apex, &profile] {
+            assert_eq!(req.header("x-forwarded-proto"), Some("https"));
+            assert_eq!(req.header(CLIENT_CLASS_HEADER), Some("browser"));
+        }
         let apex_key = apex.cache_key.expect("apex passthrough is cacheable");
         let profile_key = profile.cache_key.expect("profile forward sets a key");
         assert_ne!(apex_key, profile_key);
