@@ -2570,6 +2570,9 @@ Deno.test("name server lookup errors return uncached 503s and recover on retry",
     for (const result of [await handler(request), await middlewareRequest()]) {
       assert(result instanceof Response);
       assertEquals(result.status, 503);
+      assertEquals(result.headers.get("retry-after"), "5");
+      assertEquals(result.headers.get("content-type"), "text/plain; charset=utf-8");
+      assertMatch(await result.text(), /retry/i);
       assertEquals(result.headers.get("cache-control"), "no-store");
       assertEquals(result.headers.get("cdn-cache-control"), "no-store");
       assertEquals(result.headers.get("access-control-allow-origin"), "*");

@@ -398,9 +398,11 @@ export function applyResponseCachePolicy(
 
 function lookupFailure(error: unknown): Response {
   if (!(error instanceof UsernameLookupUnavailable)) throw error;
-  return new Response(null, {
+  return new Response("Username lookup unavailable. Please retry shortly.\n", {
     status: 503,
     headers: {
+      "retry-after": "5",
+      "content-type": "text/plain; charset=utf-8",
       "cache-control": "no-store",
       "cdn-cache-control": "no-store",
       "access-control-allow-origin": "*",
