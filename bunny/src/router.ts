@@ -539,6 +539,44 @@ export function passthroughCacheMode(
   };
 }
 
+const TRACKING_PARAMS = new Set([
+  "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "fbclid", "gclid",
+]);
+
+// Run before Pull Zone lookup. Avoid URLSearchParams serialization, which
+// rewrites unrelated values, bare flags and percent escapes.
+export function normalizeCacheRequest(request: Request, host: string, url: URL): Request {
+  if (
+    !/(?:utm_|fbclid|gclid|%)/i.test(url.search) || request.method !== "GET" ||
+    request.headers.has("authorization") ||
+    request.headers.has("x-pubkey") || request.headers.has("upgrade")
+  ) return request;
+
+  const fields = url.search.slice(1).split("&");
+  const kept = fields.filter((field) => {
+    const name = field.split("=", 1)[0];
+    return !TRACKING_PARAMS.has((name.includes("%") ? decodeApiPath(name) : name).toLowerCase());
+  });
+  if (kept.length === fields.length) return request;
+
+  const path = url.pathname;
+  const route = routeDecisionFor(host, request.method, path);
+  if (route.kind !== "Passthrough") return request;
+  // The www and account-portability redirects preserve the incoming query.
+  const web = route.backend === MAIN_BACKEND && isOwnedApexDomain(stripPort(host)) &&
+    path !== "/account-portability" && path !== "/account-portability/";
+  const api = route.backend === FUNNELCAKE_API_BACKEND && path.startsWith("/api/");
+  if (!web && !api) return request;
+  if (passthroughCacheMode(host, request.method, path, false, false, route.backend).kind === "Pass") {
+    return request;
+  }
+  if (api && strictTvUsesCallerContext(path, url, false)) return request;
+
+  const query = kept.join("&");
+  url.search = query ? `?${query}` : "";
+  return new Request(url, request);
+}
+
 export function candidateCacheAction(
   honorsSie: boolean,
   isServerError: boolean,
@@ -1167,6 +1205,15 @@ export function classifyClientClass(userAgent: string | null | undefined): Clien
   return "browser";
 }
 
+// Only these product names match inside a longer User-Agent token.
+const BLOCKED_SCRAPER_SUBSTRINGS: readonly string[] = ["reflectionbot"];
+
+export function matchesScraperSubstring(userAgent: string | null): boolean {
+  if (!userAgent) return false;
+  const lower = userAgent.toLowerCase();
+  return BLOCKED_SCRAPER_SUBSTRINGS.some((name) => lower.includes(name));
+}
+
 const BLOCKED_SCRAPER_USER_AGENTS: readonly string[] = [
   "gptbot",
   "claudebot",
@@ -1300,7 +1347,10 @@ export function shouldBlockScraperForHost(
   if (!userAgent) {
     return false;
   }
-  if (userAgentMatchesAnyToken(userAgent, BLOCKED_SCRAPER_USER_AGENTS)) {
+  if (
+    matchesScraperSubstring(userAgent) ||
+    userAgentMatchesAnyToken(userAgent, BLOCKED_SCRAPER_USER_AGENTS)
+  ) {
     return true;
   }
   if (userAgentMatchesAnyToken(userAgent, ASSISTANT_GUIDE_ONLY_USER_AGENTS)) {
