@@ -1367,12 +1367,9 @@ fn strict_tv_uses_caller_context(path: &str, url: &Url, has_pubkey: bool) -> boo
     // Funnelcake does not share recommendations with request-specific ranking
     // inputs. Pass these before lookup so private responses do not serialize
     // waiters behind repeated uncacheable fills.
-    is_user_recommendations_path(path) && has_ranking_inputs(url)
-}
-
-fn is_user_recommendations_path(path: &str) -> bool {
-    is_user_recommendations_segments(&normalized_api_path_segments(path))
-        || is_user_recommendations_segments(&raw_split_api_path_segments(path))
+    (is_user_recommendations_segments(&normalized_api_path_segments(path))
+        || is_user_recommendations_segments(&raw_split_api_path_segments(path)))
+        && has_ranking_inputs(url)
 }
 
 fn has_ranking_inputs(url: &Url) -> bool {
@@ -1415,12 +1412,19 @@ fn strip_cache_tracking(url: &mut Url, host: &str, backend: &str) {
         TRACKING.iter().any(|key| name.eq_ignore_ascii_case(key))
     };
     if query.split('&').any(is_tracking) {
-        // Default recommendations are personalized even without ranking inputs.
-        if api
-            && is_user_recommendations_path(url.path())
-            && (tv_request(url.path(), url) != Some(TvRequest::Strict) || has_ranking_inputs(url))
-        {
-            return;
+        // Only anonymous strict user recommendations use public ranking.
+        // Other recommendation routes can be personalized or session-specific.
+        if api {
+            let segments = normalized_api_path_segments(url.path());
+            if segments
+                .iter()
+                .any(|s| s == "recommendations" || s.ends_with("-recommendations"))
+                && (!is_user_recommendations_segments(&segments)
+                    || tv_request(url.path(), url) != Some(TvRequest::Strict)
+                    || has_ranking_inputs(url))
+            {
+                return;
+            }
         }
         let clean = query
             .split('&')
@@ -3732,6 +3736,24 @@ mod tests {
             let mut url = Url::parse(&format!("{base}?{query}")).unwrap();
             strip_cache_tracking(&mut url, CANONICAL_API_HOST, FUNNELCAKE_API_BACKEND);
             assert_eq!(url.query(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn other_recommendation_routes_preserve_tracking_even_with_a_tv_selector() {
+        let id = "a".repeat(64);
+        for path in [
+            format!("/api/users/{id}/recommendations/sounds"),
+            format!("/api/experimental/users/{id}/cold-start-recommendations"),
+            format!("/api/videos/{id}/%72ecommendations"),
+            "/api/v2/videos/classics/recommendations".to_string(),
+        ] {
+            for query in ["limit=5&utm_source=x", "view=tv&utm_source=x"] {
+                let mut url =
+                    Url::parse(&format!("https://api.divine.video{path}?{query}")).unwrap();
+                strip_cache_tracking(&mut url, CANONICAL_API_HOST, FUNNELCAKE_API_BACKEND);
+                assert_eq!(url.query(), Some(query), "{path}");
+            }
         }
     }
 

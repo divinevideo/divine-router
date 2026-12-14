@@ -570,11 +570,16 @@ export function normalizeCacheRequest(request: Request, host: string, url: URL):
   if (passthroughCacheMode(host, request.method, path, false, false, route.backend).kind === "Pass") {
     return request;
   }
-  // Default recommendations are personalized even without ranking inputs.
-  if (
-    api && isUserRecommendationsPath(path) &&
-    (tvRequest(path, url) !== "Strict" || hasRankingInputs(url))
-  ) return request;
+  // Only anonymous strict user recommendations use public ranking.
+  // Other recommendation routes can be personalized or session-specific.
+  if (api) {
+    const segments = normalizedApiPathSegments(path);
+    if (
+      segments.some((s) => s === "recommendations" || s.endsWith("-recommendations")) &&
+      (!isUserRecommendationsSegments(segments) || tvRequest(path, url) !== "Strict" ||
+        hasRankingInputs(url))
+    ) return request;
+  }
 
   const query = kept.join("&");
   url.search = query ? `?${query}` : "";
@@ -990,12 +995,10 @@ export function strictTvUsesCallerContext(
     return true;
   }
 
-  return isUserRecommendationsPath(path) && hasRankingInputs(url);
-}
-
-function isUserRecommendationsPath(path: string): boolean {
-  return isUserRecommendationsSegments(normalizedApiPathSegments(path)) ||
+  const isUserRecommendations =
+    isUserRecommendationsSegments(normalizedApiPathSegments(path)) ||
     isUserRecommendationsSegments(rawSplitApiPathSegments(path));
+  return isUserRecommendations && hasRankingInputs(url);
 }
 
 function hasRankingInputs(url: URL): boolean {

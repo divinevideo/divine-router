@@ -1979,6 +1979,22 @@ Deno.test("only public recommendations drop tracking before cache lookup", async
   }
 });
 
+Deno.test("other recommendations keep tracking even with a TV selector", async () => {
+  const mw = createPullZoneMiddleware();
+  const id = "a".repeat(64);
+  for (const path of [
+    `/api/users/${id}/recommendations/sounds`,
+    `/api/experimental/users/${id}/cold-start-recommendations`,
+    `/api/videos/${id}/%72ecommendations`,
+    "/api/v2/videos/classics/recommendations",
+  ]) {
+    for (const query of ["limit=5&utm_source=x", "view=tv&utm_source=x"]) {
+      const request = new Request(`https://api.divine.video${path}?${query}`);
+      assert(await mw.onClientRequest({ request }) === request, request.url);
+    }
+  }
+});
+
 Deno.test("tracking normalization leaves pass routes, caller context and other backends alone", async () => {
   const mw = createPullZoneMiddleware();
   const api = "https://api.divine.video/api/videos?utm_source=x";
