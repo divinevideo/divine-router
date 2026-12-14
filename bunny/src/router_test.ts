@@ -2499,6 +2499,25 @@ Deno.test("name server outages and invalid responses never become negative ident
       assertEquals(result.status, 503);
       assertEquals(result.headers.get("cache-control"), "no-store");
       assertEquals(result.headers.get("cdn-cache-control"), "no-store");
+      assertEquals(result.headers.get("access-control-allow-origin"), "*");
     }
   }
+});
+
+Deno.test("WebFinger never resolves padded names through a trimming name server", async () => {
+  let calls = 0;
+  const usernameStore = new NameServerUsernameStore(() => {
+    calls++;
+    return Promise.resolve(Response.json(makeActiveUser("a".repeat(64))));
+  });
+  for (const name of ["%20alice", "alice%20", "%09alice", "alice%C2%A0"]) {
+    const request = new Request(
+      `https://divine.video/.well-known/webfinger?resource=acct:${name}@divine.video`,
+    );
+    assertEquals((await createRouterHandler({ usernameStore })(request)).status, 404);
+    const result = await createPullZoneMiddleware({ usernameStore }).onOriginRequest({ request });
+    assert(result instanceof Response);
+    assertEquals(result.status, 404);
+  }
+  assertEquals(calls, 0);
 });

@@ -399,7 +399,11 @@ function lookupFailure(error: unknown): Response {
   if (!(error instanceof UsernameLookupUnavailable)) throw error;
   return new Response(null, {
     status: 503,
-    headers: { "cache-control": "no-store", "cdn-cache-control": "no-store" },
+    headers: {
+      "cache-control": "no-store",
+      "cdn-cache-control": "no-store",
+      "access-control-allow-origin": "*",
+    },
   });
 }
 

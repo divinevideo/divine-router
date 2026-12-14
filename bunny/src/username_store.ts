@@ -200,7 +200,9 @@ export class NameServerUsernameStore implements UsernameStore {
   constructor(private readonly fetcher: typeof fetch = fetch) {}
 
   async lookup(username: string): Promise<UsernameData | null> {
-    if (!username || username.length > 253 || username === "." || username === "..") return null;
+    // The upstream trims input. Never build discovery links for a different spelling.
+    if (!username || username.length > 253 || /\s/u.test(username) ||
+      username === "." || username === "..") return null;
     try {
       const response = await this.fetcher(
         `https://${NAME_SERVER_BACKEND_HOST}/api/username/lookup/${encodeURIComponent(username)}`,
