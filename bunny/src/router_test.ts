@@ -2612,14 +2612,15 @@ Deno.test("name server supplies profile, WebFinger, NIP-05 and ready DID without
 });
 
 Deno.test("WebFinger uses one matched handle for every spelling in both entry points", async () => {
-  for (const [requested, matched] of [
-    ["café", "xn--caf-dma"],
-    ["xn--caf-dma", "xn--caf-dma"],
-    ["al\u00adice", "alice"],
-    ["al\u200bice", "alice"],
-    ["ａlice", "alice"],
-    ["first.last", "firstlast"],
-    ["legacy._user", "legacy_user"],
+  for (const [requested, matched, expectedHandle] of [
+    ["café", "xn--caf-dma", "xn--caf-dma"],
+    ["xn--caf-dma", "xn--caf-dma", "xn--caf-dma"],
+    ["al\u00adice", "alice", "alice"],
+    ["al\u200bice", "alice", "alice"],
+    ["ａlice", "alice", "alice"],
+    ["first.last", "firstlast", "firstlast"],
+    ["legacy._user", "legacy_user", "legacy_user"],
+    ["legacycase", "LegacyCase", "legacycase"],
   ]) {
     const usernameStore = new NameServerUsernameStore((input) => {
       assertEquals(new URL(String(input)).pathname, `/api/username/lookup/${encodeURIComponent(requested)}`);
@@ -2636,7 +2637,15 @@ Deno.test("WebFinger uses one matched handle for every spelling in both entry po
     for (const response of [await standalone(request), await middleware.onOriginRequest({ request })]) {
       assert(response instanceof Response);
       assertEquals(response.status, 200);
-      assertEquals(await response.json(), buildWebFingerJrd(matched));
+      const jrd = await response.json();
+      const profile = `https://${expectedHandle}.divine.video`;
+      const actor = `https://divine.video/ap/users/${expectedHandle}`;
+      assertEquals(jrd.subject, `acct:${expectedHandle}@divine.video`);
+      assertEquals(jrd.aliases, [profile, actor]);
+      assertEquals(jrd.links.map(({ rel, href }: { rel: string; href: string }) => [rel, href]), [
+        ["http://webfinger.net/rel/profile-page", profile],
+        ["self", actor],
+      ]);
     }
   }
 });

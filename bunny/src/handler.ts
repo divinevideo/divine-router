@@ -441,7 +441,8 @@ async function handleWebFinger(url: URL, store: UsernameStore): Promise<Response
         classifyHost(host).kind !== "Username"
       ) return webFingerNotFoundResponse();
     }
-    return new Response(JSON.stringify(buildWebFingerJrd(handle)), {
+    // The ActivityPub gateway lowercases the handle when it builds the actor ID.
+    return new Response(JSON.stringify(buildWebFingerJrd(handle.toLowerCase())), {
       status: 200,
       headers: {
         "content-type": "application/jrd+json",
