@@ -9,8 +9,8 @@ export interface UsernameStore {
 }
 
 /**
- * Looks up a username with the same defensive dotless fallback as src/main.rs
- * (handles legacy dotted names like lele.pons -> lelepons).
+ * Applies the same defensive dotless fallback as src/main.rs for stores that
+ * do exact lookups. A store that resolves aliases supplies the final answer.
  */
 export async function lookupUsernameWithFallback(
   store: UsernameStore,
