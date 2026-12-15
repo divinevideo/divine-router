@@ -18,6 +18,8 @@ import {
   isUncacheablePaymentApiRoute,
   MAIN_BACKEND,
   MAIN_BACKEND_HOST,
+  matchesScraperSubstring,
+  normalizeCacheRequest,
   normalizedAcceptEncoding,
   parseEffectiveCacheTtlSecs,
   parseStrictTvAgeSecs,
@@ -717,8 +719,15 @@ export function createPullZoneMiddleware(config: RouterConfig = {}) {
   const proxy = createRouterHandler(config);
 
   const onClientRequest = async ({ request }: { request: Request }): Promise<Request | Response> => {
-    const path = new URL(request.url).pathname;
-    if (!isUncacheablePaymentApiRoute(resolvePublicHost(request, config), path)) return request;
+    const url = new URL(request.url);
+    const host = resolvePublicHost(request, config);
+    const ua = request.headers.get("user-agent");
+    if (matchesScraperSubstring(ua) && shouldBlockScraperForHost(host, request.method, url.pathname, ua)) {
+      return blockedScraperResponse();
+    }
+    if (!isUncacheablePaymentApiRoute(host, url.pathname)) {
+      return normalizeCacheRequest(request, host, url);
+    }
 
     // Returning a response here skips the cache lookup, stale fallback and
     // origin coalescing. Use the same parsed URL and proxy as standalone mode.
