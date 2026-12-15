@@ -2701,9 +2701,10 @@ Deno.test("name server lookup errors return uncached 503s and recover on retry",
     () => new Response("missing endpoint", { status: 404 }),
     () => Response.json({ error: "unexpected" }, { status: 404 }),
     () => Response.json({}, { status: 503 }),
+    () => new Response("{", { headers: { "content-type": "application/json" } }),
     () => Response.json({ pubkey, relays: [], status: "held" }),
     () => Response.json({ pubkey: "invalid", relays: [], status: "active" }),
-    () => { throw new Error("timeout"); },
+    () => { throw new DOMException("synthetic timeout", "TimeoutError"); },
   ]) {
     let upstream = fixture;
     const usernameStore = new NameServerUsernameStore(() => Promise.resolve(upstream()));

@@ -215,8 +215,8 @@ export class NameServerUsernameStore implements UsernameStore {
       // A plain 404 also occurs when the deployment lacks this endpoint.
       if (![200, 404].includes(response.status) ||
         response.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
-        await response.body?.cancel();
-        throw new UsernameLookupUnavailable();
+        void response.body?.cancel().catch(() => {});
+        throw new UsernameLookupUnavailable(`unexpected response (HTTP ${response.status})`);
       }
       const record = await response.json();
       if (response.status === 404 && record?.ok === false) {
@@ -225,7 +225,7 @@ export class NameServerUsernameStore implements UsernameStore {
       if (response.status !== 200 || record?.status !== "active" ||
         typeof record.pubkey !== "string" || !/^[0-9a-f]{64}$/.test(record.pubkey) ||
         !Array.isArray(record.relays) || !record.relays.every((r: unknown) => typeof r === "string")) {
-        throw new UsernameLookupUnavailable();
+        throw new UsernameLookupUnavailable(`invalid lookup payload (HTTP ${response.status})`);
       }
       const ready = record.atproto_state === "ready" &&
         typeof record.atproto_did === "string" && record.atproto_did.startsWith("did:");
@@ -237,8 +237,13 @@ export class NameServerUsernameStore implements UsernameStore {
         atproto_state: ready ? "ready" : null,
         atproto_did: ready ? record.atproto_did : null,
       };
-    } catch {
-      throw new UsernameLookupUnavailable();
+    } catch (error) {
+      if (error instanceof UsernameLookupUnavailable) throw error;
+      if (error instanceof DOMException && error.name === "TimeoutError") {
+        throw new UsernameLookupUnavailable("request timed out");
+      }
+      if (error instanceof SyntaxError) throw new UsernameLookupUnavailable("malformed JSON");
+      throw new UsernameLookupUnavailable("request failed");
     }
   }
 }

@@ -400,6 +400,8 @@ export function applyResponseCachePolicy(
 
 function lookupFailure(error: unknown): Response {
   if (!(error instanceof UsernameLookupUnavailable)) throw error;
+  // These messages describe the failure category without identifying the lookup.
+  console.error(`username lookup unavailable: ${error.message}`);
   return new Response("Username lookup unavailable. Please retry shortly.\n", {
     status: 503,
     headers: {
@@ -433,7 +435,9 @@ async function handleWebFinger(url: URL, store: UsernameStore): Promise<Response
     // Alias resolution happens upstream. Older responses cannot tell us
     // which identity matched, so retry instead of guessing an actor ID.
     const handle = store.resolvesAliases ? userData.username_canonical : parsed.user;
-    if (typeof handle !== "string" || !handle) throw new UsernameLookupUnavailable();
+    if (typeof handle !== "string" || !handle) {
+      throw new UsernameLookupUnavailable("matched handle missing from lookup payload");
+    }
     if (store.resolvesAliases) {
       const host = `${handle}.${CANONICAL_WEBFINGER_DOMAIN}`;
       if (
