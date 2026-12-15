@@ -76,6 +76,7 @@ import {
   lookupUsernameWithFallback,
   MemoryUsernameStore,
   NameServerUsernameStore,
+  NullUsernameStore,
 } from "./username_store.ts";
 
 Deno.test("API path decoding preserves opaque segments", () => {
@@ -2547,13 +2548,17 @@ Deno.test("Bunny client hook bypasses fresh and stale cache entries only for nut
 });
 
 Deno.test("invalid username sources cannot silently switch discovery providers", () => {
-  const store = (source?: string) => createUsernameStoreFromEnv({
-    get: (key) => key === "USERNAME_SOURCE" ? source : "fixture",
+  const store = (source?: string, credentials: Record<string, string> = {}) => createUsernameStoreFromEnv({
+    get: (key) => key === "USERNAME_SOURCE" ? source : credentials[key],
   });
-  assert(store("name-server") instanceof NameServerUsernameStore);
-  assert(store() instanceof BunnyDatabaseUsernameStore);
-  assert(store("database") instanceof BunnyDatabaseUsernameStore);
+  const credentials = { BUNNY_DB_URL: "https://db.example", BUNNY_DB_TOKEN: "fixture" };
+  assert(store(" Name-Server ", credentials) instanceof NameServerUsernameStore);
+  assert(store(undefined, credentials) instanceof BunnyDatabaseUsernameStore);
+  assert(store("Database", credentials) instanceof BunnyDatabaseUsernameStore);
+  assert(store() instanceof NullUsernameStore);
   assertThrows(() => store("nameserver"), Error, "USERNAME_SOURCE");
+  assertThrows(() => store(" "), Error, "USERNAME_SOURCE");
+  assertThrows(() => store("database", { BUNNY_DB_URL: "https://db.example" }), Error, "BUNNY_DB_TOKEN");
 });
 
 Deno.test("name server supplies profile, WebFinger, NIP-05 and ready DID without viewer headers", async () => {
