@@ -230,7 +230,7 @@ export class NameServerUsernameStore implements UsernameStore {
       const ready = record.atproto_state === "ready" &&
         typeof record.atproto_did === "string" && record.atproto_did.startsWith("did:");
       return {
-        username_canonical: record.username_canonical,
+        username_canonical: typeof record.username_canonical === "string" ? record.username_canonical : undefined,
         pubkey: record.pubkey,
         status: "active",
         relays: record.relays,

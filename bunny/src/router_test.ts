@@ -2685,6 +2685,16 @@ Deno.test("the name server owns alias resolution including negative answers", as
   assertEquals(urls, ["https://names.divine.video/api/username/lookup/first.last"]);
 });
 
+Deno.test("name server lookup only exposes a string matched handle", async () => {
+  const store = new NameServerUsernameStore(() => Promise.resolve(Response.json({
+    ...makeActiveUser("a".repeat(64)),
+    username_canonical: 42,
+  })));
+  const user = await store.lookup("alice");
+  assert(user);
+  assertEquals(user.username_canonical, undefined);
+});
+
 Deno.test("name server lookup errors return uncached 503s and recover on retry", async () => {
   const pubkey = "a".repeat(64);
   for (const fixture of [
