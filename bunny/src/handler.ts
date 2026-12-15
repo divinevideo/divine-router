@@ -10,7 +10,9 @@ import {
   buildUsernameNotFoundResponse,
   buildWebFingerJrd,
   candidateCacheAction,
+  CANONICAL_WEBFINGER_DOMAIN,
   classifyClientClass,
+  classifyHost,
   CLIENT_CLASS_HEADER,
   isStrictTvApiRequest,
   isUncacheablePaymentApiRoute,
@@ -47,6 +49,7 @@ import {
 import {
   lookupUsernameWithFallback,
   NullUsernameStore,
+  UsernameLookupUnavailable,
   type UsernameStore,
 } from "./username_store.ts";
 
@@ -395,6 +398,22 @@ export function applyResponseCachePolicy(
   });
 }
 
+function lookupFailure(error: unknown): Response {
+  if (!(error instanceof UsernameLookupUnavailable)) throw error;
+  // These messages describe the failure category without identifying the lookup.
+  console.error(`username lookup unavailable: ${error.message}`);
+  return new Response("Username lookup unavailable. Please retry shortly.\n", {
+    status: 503,
+    headers: {
+      "retry-after": "5",
+      "content-type": "text/plain; charset=utf-8",
+      "cache-control": "no-store",
+      "cdn-cache-control": "no-store",
+      "access-control-allow-origin": "*",
+    },
+  });
+}
+
 async function handleWebFinger(url: URL, store: UsernameStore): Promise<Response> {
   const resource = url.searchParams.get("resource") ?? "";
   const parsed = parseWebFingerResource(resource);
@@ -413,7 +432,21 @@ async function handleWebFinger(url: URL, store: UsernameStore): Promise<Response
 
   const userData = await lookupUsernameWithFallback(store, parsed.user);
   if (userData && userData.status === "active") {
-    return new Response(JSON.stringify(buildWebFingerJrd(parsed.user)), {
+    // Alias resolution happens upstream. Older responses cannot tell us
+    // which identity matched, so retry instead of guessing an actor ID.
+    const handle = store.resolvesAliases ? userData.username_canonical : parsed.user;
+    if (typeof handle !== "string" || !handle) {
+      throw new UsernameLookupUnavailable("matched handle missing from lookup payload");
+    }
+    if (store.resolvesAliases) {
+      const host = `${handle}.${CANONICAL_WEBFINGER_DOMAIN}`;
+      if (
+        !/^[a-z0-9_-]{1,63}$/i.test(handle) || !URL.canParse(`https://${host}`) ||
+        classifyHost(host).kind !== "Username"
+      ) return webFingerNotFoundResponse();
+    }
+    // The ActivityPub gateway lowercases the handle when it builds the actor ID.
+    return new Response(JSON.stringify(buildWebFingerJrd(handle.toLowerCase())), {
       status: 200,
       headers: {
         "content-type": "application/jrd+json",
@@ -581,7 +614,7 @@ export function createRouterHandler(
   const store = config.usernameStore ?? new NullUsernameStore();
   const fetcher = config.fetcher ?? fetch;
 
-  return async (request: Request): Promise<Response> => {
+  const handle = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
     const originalHost = resolvePublicHost(request, config);
     const originalProto = resolveRequestProto(request);
@@ -674,6 +707,7 @@ export function createRouterHandler(
       }
     }
   };
+  return (request) => handle(request).catch(lookupFailure);
 }
 
 /**
@@ -899,5 +933,9 @@ export function createPullZoneMiddleware(config: RouterConfig = {}) {
     );
   };
 
-  return { onClientRequest, onOriginRequest, onOriginResponse };
+  return {
+    onClientRequest,
+    onOriginRequest: (ctx: { request: Request }) => onOriginRequest(ctx).catch(lookupFailure),
+    onOriginResponse,
+  };
 }

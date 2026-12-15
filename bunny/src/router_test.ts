@@ -1,7 +1,7 @@
 // ABOUTME: Comprehensive unit and integration test suite for the Bunny Edge Scripting router port.
 // ABOUTME: Mirrors every routing, header, caching, Accept-Encoding, and identity test in src/main.rs.
 
-import { assert, assertEquals, assertMatch } from "@std/assert";
+import { assert, assertEquals, assertMatch, assertThrows } from "@std/assert";
 import {
   ACTIVITYPUB_BACKEND,
   ACTIVITYPUB_BACKEND_HOST,
@@ -72,8 +72,11 @@ import {
 import { applyResponseCachePolicy, createPullZoneMiddleware, createRouterHandler } from "./handler.ts";
 import {
   BunnyDatabaseUsernameStore,
+  createUsernameStoreFromEnv,
   lookupUsernameWithFallback,
   MemoryUsernameStore,
+  NameServerUsernameStore,
+  NullUsernameStore,
 } from "./username_store.ts";
 
 Deno.test("API path decoding preserves opaque segments", () => {
@@ -2542,4 +2545,211 @@ Deno.test("Bunny client hook bypasses fresh and stale cache entries only for nut
   assertEquals(response.body, null);
   assertEquals(response.headers.get("cache-control"), "private, no-store");
   assertEquals(response.headers.get("cdn-cache-control"), "no-store");
+});
+
+Deno.test("invalid username sources cannot silently switch discovery providers", () => {
+  const store = (source?: string, credentials: Record<string, string> = {}) => createUsernameStoreFromEnv({
+    get: (key) => key === "USERNAME_SOURCE" ? source : credentials[key],
+  });
+  const credentials = { BUNNY_DB_URL: "https://db.example", BUNNY_DB_TOKEN: "fixture" };
+  assert(store(" Name-Server ", credentials) instanceof NameServerUsernameStore);
+  assert(store(undefined, credentials) instanceof BunnyDatabaseUsernameStore);
+  assert(store("Database", credentials) instanceof BunnyDatabaseUsernameStore);
+  assert(store() instanceof NullUsernameStore);
+  assertThrows(() => store("nameserver"), Error, "USERNAME_SOURCE");
+  assertThrows(() => store(" "), Error, "USERNAME_SOURCE");
+  assertThrows(() => store("database", { BUNNY_DB_URL: "https://db.example" }), Error, "BUNNY_DB_TOKEN");
+});
+
+Deno.test("name server supplies profile, WebFinger, NIP-05 and ready DID without viewer headers", async () => {
+  const pubkey = "a".repeat(64);
+  const relays = ["wss://relay.example"];
+  const calls: Request[] = [];
+  let ready = true;
+  const usernameStore = new NameServerUsernameStore((input, init) => {
+    calls.push(new Request(input, init));
+    return Promise.resolve(Response.json({
+      username_canonical: "alice", pubkey, relays, status: "active", atproto_state: ready ? "ready" : "pending",
+      atproto_did: "did:plc:example",
+    }));
+  });
+  const handler = createRouterHandler({ usernameStore });
+  const edge = createPullZoneMiddleware({ usernameStore });
+  const user = (path: string) => new Request("https://alice.divine.video" + path, {
+    headers: { authorization: "Bearer synthetic", cookie: "test=one" },
+  });
+  const nip = await handler(user("/.well-known/nostr.json?name=_"));
+  assertEquals(nip.status, 200);
+  assertEquals(await nip.json(), { names: { _: pubkey }, relays: { [pubkey]: relays } });
+  const wf = await handler(new Request(
+    "https://divine.video/.well-known/webfinger?resource=acct:alice@divine.video",
+  ));
+  assertEquals(wf.status, 200);
+  const jrd = await wf.json();
+  assertEquals(jrd.subject, "acct:alice@divine.video");
+  assertEquals(jrd.links, [
+    {
+      rel: "http://webfinger.net/rel/profile-page",
+      type: "text/html",
+      href: "https://alice.divine.video",
+    },
+    {
+      rel: "self",
+      type: "application/activity+json",
+      href: "https://divine.video/ap/users/alice",
+    },
+  ]);
+  const profile = await edge.onOriginRequest({ request: user("/") });
+  assert(profile instanceof Request);
+  assertEquals(profile.headers.get("x-original-host"), "alice.divine.video");
+  const did = await edge.onOriginRequest({ request: user("/.well-known/atproto-did") });
+  assert(did instanceof Response);
+  assertEquals(did.status, 200);
+  assertEquals(await did.text(), "did:plc:example");
+  ready = false;
+  assertEquals((await handler(user("/.well-known/atproto-did"))).status, 404);
+  assertEquals(calls.length, 5);
+  for (const req of calls) {
+    assertEquals(req.url, "https://names.divine.video/api/username/lookup/alice");
+    assertEquals(req.redirect, "error");
+    assertEquals([...req.headers], [["accept", "application/json"]]);
+  }
+});
+
+Deno.test("WebFinger uses one matched handle for every spelling in both entry points", async () => {
+  for (const [requested, matched, expectedHandle] of [
+    ["café", "xn--caf-dma", "xn--caf-dma"],
+    ["xn--caf-dma", "xn--caf-dma", "xn--caf-dma"],
+    ["al\u00adice", "alice", "alice"],
+    ["al\u200bice", "alice", "alice"],
+    ["ａlice", "alice", "alice"],
+    ["first.last", "firstlast", "firstlast"],
+    ["legacy._user", "legacy_user", "legacy_user"],
+    ["legacycase", "LegacyCase", "legacycase"],
+  ]) {
+    const usernameStore = new NameServerUsernameStore((input) => {
+      assertEquals(new URL(String(input)).pathname, `/api/username/lookup/${encodeURIComponent(requested)}`);
+      return Promise.resolve(Response.json({
+        ...makeActiveUser("a".repeat(64)),
+        username_canonical: matched,
+      }));
+    });
+    const request = new Request(
+      `https://dvines.org/.well-known/webfinger?resource=acct:${encodeURIComponent(requested)}@dvines.org`,
+    );
+    const standalone = createRouterHandler({ usernameStore });
+    const middleware = createPullZoneMiddleware({ usernameStore });
+    for (const response of [await standalone(request), await middleware.onOriginRequest({ request })]) {
+      assert(response instanceof Response);
+      assertEquals(response.status, 200);
+      const jrd = await response.json();
+      const profile = `https://${expectedHandle}.divine.video`;
+      const actor = `https://divine.video/ap/users/${expectedHandle}`;
+      assertEquals(jrd.subject, `acct:${expectedHandle}@divine.video`);
+      assertEquals(jrd.aliases, [profile, actor]);
+      assertEquals(jrd.links.map(({ rel, href }: { rel: string; href: string }) => [rel, href]), [
+        ["http://webfinger.net/rel/profile-page", profile],
+        ["self", actor],
+      ]);
+    }
+  }
+});
+
+Deno.test("WebFinger never guesses the handle from an old or unroutable lookup", async () => {
+  for (const [matched, status] of [
+    [undefined, 503], [null, 503], [42, 503], ["", 503],
+    ["first.last", 404], ["alice/other", 404], ["api", 404], ["a".repeat(64), 404],
+  ] as const) {
+    const usernameStore = new NameServerUsernameStore(() => Promise.resolve(Response.json({
+      ...makeActiveUser("a".repeat(64)),
+      username_canonical: matched,
+    })));
+    const request = new Request(
+      "https://divine.video/.well-known/webfinger?resource=acct:first.last@divine.video",
+    );
+    const standalone = createRouterHandler({ usernameStore });
+    const middleware = createPullZoneMiddleware({ usernameStore });
+    for (const response of [await standalone(request), await middleware.onOriginRequest({ request })]) {
+      assert(response instanceof Response);
+      assertEquals(response.status, status);
+      assertEquals(response.headers.get("cache-control"), "no-store");
+    }
+  }
+});
+
+Deno.test("the name server owns alias resolution including negative answers", async () => {
+  const urls: string[] = [];
+  const store = new NameServerUsernameStore((url) => {
+    urls.push(String(url));
+    return Promise.resolve(Response.json({ ok: false, error: "Username not found" }, {
+      status: 404,
+      headers: { "content-type": "Application/JSON; charset=UTF-8" },
+    }));
+  });
+  assertEquals(await lookupUsernameWithFallback(store, "first.last"), null);
+  assertEquals(urls, ["https://names.divine.video/api/username/lookup/first.last"]);
+});
+
+Deno.test("name server lookup only exposes a string matched handle", async () => {
+  const store = new NameServerUsernameStore(() => Promise.resolve(Response.json({
+    ...makeActiveUser("a".repeat(64)),
+    username_canonical: 42,
+  })));
+  const user = await store.lookup("alice");
+  assert(user);
+  assertEquals(user.username_canonical, undefined);
+});
+
+Deno.test("name server lookup errors return uncached 503s and recover on retry", async () => {
+  const pubkey = "a".repeat(64);
+  for (const fixture of [
+    () => new Response("missing endpoint", { status: 404 }),
+    () => Response.json({ error: "unexpected" }, { status: 404 }),
+    () => Response.json({}, { status: 503 }),
+    () => new Response("{", { headers: { "content-type": "application/json" } }),
+    () => Response.json({ pubkey, relays: [], status: "held" }),
+    () => Response.json({ pubkey: "invalid", relays: [], status: "active" }),
+    () => { throw new DOMException("synthetic timeout", "TimeoutError"); },
+  ]) {
+    let upstream = fixture;
+    const usernameStore = new NameServerUsernameStore(() => Promise.resolve(upstream()));
+    const request = new Request("https://alice.divine.video/.well-known/nostr.json?name=_");
+    const handler = createRouterHandler({ usernameStore });
+    const middleware = createPullZoneMiddleware({ usernameStore });
+    const middlewareRequest = () => middleware.onOriginRequest({ request });
+    for (const result of [await handler(request), await middlewareRequest()]) {
+      assert(result instanceof Response);
+      assertEquals(result.status, 503);
+      assertEquals(result.headers.get("retry-after"), "5");
+      assertEquals(result.headers.get("content-type"), "text/plain; charset=utf-8");
+      assertMatch(await result.text(), /retry/i);
+      assertEquals(result.headers.get("cache-control"), "no-store");
+      assertEquals(result.headers.get("cdn-cache-control"), "no-store");
+      assertEquals(result.headers.get("access-control-allow-origin"), "*");
+    }
+    upstream = () => Response.json(makeActiveUser(pubkey));
+    for (const result of [await handler(request), await middlewareRequest()]) {
+      assert(result instanceof Response);
+      assertEquals(result.status, 200);
+      assertEquals(await result.json(), { names: { _: pubkey } });
+    }
+  }
+});
+
+Deno.test("WebFinger never resolves padded names through a trimming name server", async () => {
+  let calls = 0;
+  const usernameStore = new NameServerUsernameStore(() => {
+    calls++;
+    return Promise.resolve(Response.json(makeActiveUser("a".repeat(64))));
+  });
+  for (const name of ["%20alice", "alice%20", "%09alice", "alice%C2%A0"]) {
+    const request = new Request(
+      `https://divine.video/.well-known/webfinger?resource=acct:${name}@divine.video`,
+    );
+    assertEquals((await createRouterHandler({ usernameStore })(request)).status, 404);
+    const result = await createPullZoneMiddleware({ usernameStore }).onOriginRequest({ request });
+    assert(result instanceof Response);
+    assertEquals(result.status, 404);
+  }
+  assertEquals(calls, 0);
 });

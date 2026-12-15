@@ -86,6 +86,7 @@ const SOUND_PROXY_API_PATHS: ReadonlySet<string> = new Set([
 ]);
 
 export interface UsernameData {
+  username_canonical?: string;
   pubkey: string;
   relays?: string[];
   status?: string;
