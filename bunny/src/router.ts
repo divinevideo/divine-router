@@ -8,6 +8,7 @@ export const FUNNELCAKE_API_BACKEND = "funnelcake_api" as const;
 export const CANDIDATE_API_BACKEND = "funnelcake_candidate" as const;
 export const MOBILE_API_BACKEND = "mobile_api" as const;
 export const SOUND_PROXY_BACKEND = "sound_proxy" as const;
+export const CHAT_API_BACKEND = "chat_api" as const;
 export const ACTIVITYPUB_BACKEND = "activitypub_gateway" as const;
 export const SHORTENER_BACKEND = "link_shortener" as const;
 export const NAME_SERVER_BACKEND = "name_server" as const;
@@ -20,6 +21,7 @@ export type BackendName =
   | typeof CANDIDATE_API_BACKEND
   | typeof MOBILE_API_BACKEND
   | typeof SOUND_PROXY_BACKEND
+  | typeof CHAT_API_BACKEND
   | typeof ACTIVITYPUB_BACKEND
   | typeof SHORTENER_BACKEND
   | typeof NAME_SERVER_BACKEND;
@@ -31,6 +33,7 @@ export const FUNNELCAKE_BACKEND_HOST = "relay.divine.video";
 export const CANDIDATE_BACKEND_HOST = "relay2.divine.video";
 export const MOBILE_API_BACKEND_HOST = "api-relay-prod.divine.video";
 export const SOUND_PROXY_BACKEND_HOST = "sounds.divine.video";
+export const CHAT_API_BACKEND_HOST = "chat-relay.divine.video";
 export const ACTIVITYPUB_BACKEND_HOST = "divine-activity-pub.protestnet.workers.dev";
 export const SHORTENER_BACKEND_HOST = "vaguely-robust-ant.edgecompute.app";
 export const NAME_SERVER_BACKEND_HOST = "names.divine.video";
@@ -84,6 +87,13 @@ const SOUND_PROXY_API_PATHS: ReadonlySet<string> = new Set([
   "/api/sounds/providers",
   "/api/sounds/trending",
 ]);
+
+/**
+ * Public chat-room history, served beside the chat relay rather than by
+ * Funnelcake. Bunny only: src/main.rs has no `chat_api` backend, so a rollback
+ * to Fastly sends this path to Funnelcake's 404 and apps read the relay.
+ */
+export const ROOM_EVENTS_PATH = "/api/rooms/events";
 
 export interface UsernameData {
   username_canonical?: string;
@@ -268,6 +278,10 @@ export function apiBackendFor(host: string, method: string, path: string): Backe
     return SOUND_PROXY_BACKEND;
   }
 
+  if (path === ROOM_EVENTS_PATH && method === "GET") {
+    return CHAT_API_BACKEND;
+  }
+
   return FUNNELCAKE_API_BACKEND;
 }
 
@@ -330,6 +344,8 @@ export function backendHostFor(backend: BackendName | string): string {
       return MOBILE_API_BACKEND_HOST;
     case SOUND_PROXY_BACKEND:
       return SOUND_PROXY_BACKEND_HOST;
+    case CHAT_API_BACKEND:
+      return CHAT_API_BACKEND_HOST;
     case ACTIVITYPUB_BACKEND:
       return ACTIVITYPUB_BACKEND_HOST;
     case SHORTENER_BACKEND:
@@ -484,6 +500,9 @@ export function honorsOriginStaleIfError(
     !isWebsocketUpgrade &&
     // The origin enforces an hourly batch expiry for this paginated feed.
     path !== "/api/videos/recent-restorations" &&
+    // Moderators delete messages at the relay. The day-long stale window would
+    // keep serving them for as long as that relay is down.
+    path !== ROOM_EVENTS_PATH &&
     (policy.cacheable || isRssFeedPath(path))
   );
 }

@@ -56,6 +56,8 @@ import {
   shouldNormalizeAcceptEncoding,
   SOUND_PROXY_BACKEND,
   SOUND_PROXY_BACKEND_HOST,
+  CHAT_API_BACKEND,
+  CHAT_API_BACKEND_HOST,
   staleIfErrorOverrideSecs,
   STRICT_TV_POLICY,
   STRICT_TV_POLICY_HEADER,
@@ -482,6 +484,55 @@ Deno.test("API backend routing: mobile_api, sound_proxy, and Funnelcake fallback
   }
   assertEquals(apiBackendFor("api.dvines.org", "GET", "/api/sounds/trending"), FUNNELCAKE_API_BACKEND);
   assertEquals(backendHostFor(SOUND_PROXY_BACKEND), SOUND_PROXY_BACKEND_HOST);
+});
+
+Deno.test("chat room history routes to the chat API on the canonical API host only", () => {
+  assertEquals(apiBackendFor(CANONICAL_API_HOST, "GET", "/api/rooms/events"), CHAT_API_BACKEND);
+  assertEquals(backendHostFor(CHAT_API_BACKEND), CHAT_API_BACKEND_HOST);
+  for (const path of ["/api/rooms", "/api/rooms/events/", "/api/rooms/events/extra", "/v1/reports", "/v1/decisions"]) {
+    assertEquals(apiBackendFor(CANONICAL_API_HOST, "GET", path), FUNNELCAKE_API_BACKEND);
+  }
+  for (const method of ["POST", "PUT", "DELETE", "HEAD", "OPTIONS"]) {
+    assertEquals(apiBackendFor(CANONICAL_API_HOST, method, "/api/rooms/events"), FUNNELCAKE_API_BACKEND);
+  }
+  assertEquals(apiBackendFor("api.dvines.org", "GET", "/api/rooms/events"), FUNNELCAKE_API_BACKEND);
+});
+
+Deno.test("chat room history is cached for the origin's lifetime and never reused stale", async () => {
+  const { onOriginRequest, onOriginResponse } = createPullZoneMiddleware();
+  const query = `?author=${"a".repeat(64)}&kind=1059&limit=200`;
+  const request = await onOriginRequest({
+    request: new Request(`https://api.divine.video/api/rooms/events${query}`, {
+      headers: { host: "api.divine.video" },
+    }),
+  }) as Request;
+  assertEquals(request.url, `https://${CHAT_API_BACKEND_HOST}/api/rooms/events${query}`);
+  assertEquals(request.headers.get("host"), CHAT_API_BACKEND_HOST);
+
+  const fresh = await onOriginResponse({
+    request,
+    response: new Response("{}", {
+      headers: {
+        "cache-control":
+          "public, max-age=0, must-revalidate, s-maxage=5, stale-while-revalidate=0, stale-if-error=0",
+        "surrogate-control": "max-age=5, stale-while-revalidate=0, stale-if-error=0",
+      },
+    }),
+  });
+  assertEquals(
+    fresh.headers.get("cdn-cache-control"),
+    "max-age=5, stale-while-revalidate=0, stale-if-error=0",
+  );
+  assertEquals(fresh.headers.get("surrogate-control"), null);
+
+  for (const status of [400, 503]) {
+    const refused = await onOriginResponse({
+      request,
+      response: new Response("{}", { status, headers: { "cache-control": "no-store" } }),
+    });
+    assertEquals(refused.status, status);
+    assertEquals(refused.headers.get("cdn-cache-control"), "no-store");
+  }
 });
 
 Deno.test("cache policy, stale-if-error, and well-known bypass rules", () => {
