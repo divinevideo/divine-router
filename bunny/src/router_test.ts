@@ -498,41 +498,58 @@ Deno.test("chat room history routes to the chat API on the canonical API host on
   assertEquals(apiBackendFor("api.dvines.org", "GET", "/api/rooms/events"), FUNNELCAKE_API_BACKEND);
 });
 
-Deno.test("chat room history is cached for the origin's lifetime and never reused stale", async () => {
-  const { onOriginRequest, onOriginResponse } = createPullZoneMiddleware();
+Deno.test("chat room history reaches the origin before Bunny can look for a cached copy", async () => {
   const query = `?author=${"a".repeat(64)}&kind=1059&limit=200`;
-  const request = await onOriginRequest({
-    request: new Request(`https://api.divine.video/api/rooms/events${query}`, {
-      headers: { host: "api.divine.video" },
-    }),
-  }) as Request;
-  assertEquals(request.url, `https://${CHAT_API_BACKEND_HOST}/api/rooms/events${query}`);
-  assertEquals(request.headers.get("host"), CHAT_API_BACKEND_HOST);
-
-  const fresh = await onOriginResponse({
-    request,
-    response: new Response("{}", {
-      headers: {
-        "cache-control":
-          "public, max-age=0, must-revalidate, s-maxage=5, stale-while-revalidate=0, stale-if-error=0",
-        "surrogate-control": "max-age=5, stale-while-revalidate=0, stale-if-error=0",
-      },
-    }),
+  const request = new Request(`https://api.divine.video/api/rooms/events${query}`, {
+    headers: {
+      authorization: "Bearer fixture",
+      cookie: "session=fixture",
+      "x-pubkey": "fixture",
+    },
   });
-  assertEquals(
-    fresh.headers.get("cdn-cache-control"),
-    "max-age=5, stale-while-revalidate=0, stale-if-error=0",
-  );
-  assertEquals(fresh.headers.get("surrogate-control"), null);
+  let status = 200;
+  let originReads = 0;
+  const router = createPullZoneMiddleware({
+    fetcher: (input, init) => {
+      originReads++;
+      assertEquals(String(input), `https://${CHAT_API_BACKEND_HOST}/api/rooms/events${query}`);
+      const headers = new Headers(init?.headers);
+      assertEquals(headers.get("host"), CHAT_API_BACKEND_HOST);
+      for (const name of ["authorization", "cookie", "x-pubkey"]) {
+        assertEquals(headers.get(name), null);
+      }
+      return Promise.resolve(new Response("{}", {
+        status,
+        headers: { "cache-control": "public, max-age=60", "surrogate-control": "max-age=60" },
+      }));
+    },
+  });
+  const neighboringPath = new Request("https://api.divine.video/api/rooms/events/extra");
+  assertEquals(await router.onClientRequest({ request: neighboringPath }), neighboringPath);
 
-  for (const status of [400, 503]) {
-    const refused = await onOriginResponse({
-      request,
-      response: new Response("{}", { status, headers: { "cache-control": "no-store" } }),
-    });
-    assertEquals(refused.status, status);
-    assertEquals(refused.headers.get("cdn-cache-control"), "no-store");
+  for (status of [200, 400, 503]) {
+    const response = await router.onClientRequest({ request });
+    // A Response finishes the request before either a fresh or stale cache lookup.
+    assert(response instanceof Response);
+    assertEquals(response.status, status);
+    assertEquals(response.headers.get("cache-control"), "private, no-store");
+    assertEquals(response.headers.get("cdn-cache-control"), "no-store");
+    assertEquals(response.headers.get("surrogate-control"), null);
   }
+  assertEquals(originReads, 3);
+});
+
+Deno.test("room history returns an uncached 503 when the origin is unreachable", async () => {
+  const router = createPullZoneMiddleware({
+    fetcher: () => Promise.reject(new Error("origin offline")),
+  });
+  const response = await router.onClientRequest({
+    request: new Request("https://api.divine.video/api/rooms/events"),
+  });
+  assert(response instanceof Response);
+  assertEquals(response.status, 503);
+  assertEquals(response.headers.get("cache-control"), "no-store");
+  assertEquals(response.headers.get("cdn-cache-control"), "no-store");
 });
 
 Deno.test("cache policy, stale-if-error, and well-known bypass rules", () => {

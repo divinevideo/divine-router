@@ -4,6 +4,7 @@
 import {
   applyPassthroughHeaders,
   backendHostFor,
+  CHAT_API_BACKEND,
   blockedScraperResponse,
   buildAtprotoDidResponse,
   buildNip05Response,
@@ -14,6 +15,7 @@ import {
   classifyClientClass,
   classifyHost,
   CLIENT_CLASS_HEADER,
+  isRoomEventsRoute,
   isStrictTvApiRequest,
   isUncacheablePaymentApiRoute,
   MAIN_BACKEND,
@@ -152,6 +154,11 @@ function buildUpstreamHeaders(
 
   if (strictTv) {
     headers.delete(STRICT_TV_POLICY_HEADER);
+  }
+  if (backend === CHAT_API_BACKEND) {
+    headers.delete("authorization");
+    headers.delete("cookie");
+    headers.delete("x-pubkey");
   }
   headers.delete(CLIENT_CLASS_HEADER);
   if (backend === MAIN_BACKEND) {
@@ -730,7 +737,10 @@ export function createPullZoneMiddleware(config: RouterConfig = {}) {
     if (matchesScraperSubstring(ua) && shouldBlockScraperForHost(host, request.method, url.pathname, ua)) {
       return blockedScraperResponse();
     }
-    if (!isUncacheablePaymentApiRoute(host, url.pathname)) {
+    if (
+      !isUncacheablePaymentApiRoute(host, url.pathname) &&
+      !isRoomEventsRoute(host, request.method, url.pathname)
+    ) {
       return normalizeCacheRequest(request, host, url);
     }
 

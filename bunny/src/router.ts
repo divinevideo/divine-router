@@ -95,6 +95,11 @@ const SOUND_PROXY_API_PATHS: ReadonlySet<string> = new Set([
  */
 export const ROOM_EVENTS_PATH = "/api/rooms/events";
 
+export function isRoomEventsRoute(host: string, method: string, path: string): boolean {
+  return stripPort(host).toLowerCase() === CANONICAL_API_HOST &&
+    method === "GET" && path === ROOM_EVENTS_PATH;
+}
+
 export interface UsernameData {
   username_canonical?: string;
   pubkey: string;
@@ -278,7 +283,7 @@ export function apiBackendFor(host: string, method: string, path: string): Backe
     return SOUND_PROXY_BACKEND;
   }
 
-  if (path === ROOM_EVENTS_PATH && method === "GET") {
+  if (isRoomEventsRoute(host, method, path)) {
     return CHAT_API_BACKEND;
   }
 
@@ -500,9 +505,6 @@ export function honorsOriginStaleIfError(
     !isWebsocketUpgrade &&
     // The origin enforces an hourly batch expiry for this paginated feed.
     path !== "/api/videos/recent-restorations" &&
-    // Moderators delete messages at the relay. The day-long stale window would
-    // keep serving them for as long as that relay is down.
-    path !== ROOM_EVENTS_PATH &&
     (policy.cacheable || isRssFeedPath(path))
   );
 }
@@ -529,6 +531,7 @@ export function passthroughCacheMode(
   if (
     backend === MOBILE_API_BACKEND ||
     backend === SOUND_PROXY_BACKEND ||
+    backend === CHAT_API_BACKEND ||
     backend === SHORTENER_BACKEND ||
     backend === NAME_SERVER_BACKEND
   ) {

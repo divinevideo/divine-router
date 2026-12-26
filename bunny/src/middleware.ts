@@ -1,5 +1,5 @@
 // ABOUTME: Bunny Edge Scripting Pull Zone Middleware entrypoint for divine-router.
-// ABOUTME: Runs the payment route decision before cache lookup and uses origin hooks for other cache misses.
+// ABOUTME: Runs uncached payment and room reads before cache lookup; uses origin hooks for other cache misses.
 
 import * as BunnySDK from "@bunny.net/edgescript-sdk";
 import { createPullZoneMiddleware } from "./handler.ts";
