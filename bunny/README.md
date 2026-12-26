@@ -9,7 +9,7 @@ Deno/TypeScript port of `divine-router` (`src/main.rs`) for evaluating **Bunny E
 | File | Mode | When to use |
 | --- | --- | --- |
 | `src/main.ts` | **Standalone Edge Script** (`BunnySDK.net.http.serve`) | Dashboard preview or local testing of the full multi-backend router, including WebFinger, NIP-05, ATProto DID, and profile routing. |
-| `src/middleware.ts` | **Pull Zone Middleware** (`BunnySDK.net.http.servePullZone`) | Cached API traffic. `onClientRequest` runs on every request, including cache hits. Only kind-10019 payment lookups are proxied directly by that hook. |
+| `src/middleware.ts` | **Pull Zone Middleware** (`BunnySDK.net.http.servePullZone`) | API traffic. `onClientRequest` runs before cache lookup and proxies kind-10019 payment lookups and Rooms history directly. |
 | `src/dev_server.ts` | Local Deno HTTP server | Local verification using `../kv_usernames.json`. |
 
 ## Local Verification
@@ -34,17 +34,17 @@ curl -H 'Host: api.divine.video' http://127.0.0.1:8787/api/videos
 
 ## Phase 1 Staging Setup (`api.divine.video` on Bunny)
 
-`api.divine.video` is the cleanest first cutover target because it has **zero Fastly backend or KV dependencies** (it only routes to GKE `relay.divine.video`, `relay2.divine.video`, `api-relay-prod.divine.video`, and Cloudflare `sounds.divine.video`).
+`api.divine.video` has **zero Fastly backend or KV dependencies**. Its upstreams include `relay.divine.video`, `relay2.divine.video`, `api-relay-prod.divine.video`, `sounds.divine.video` and `chat-relay.divine.video`.
 
 1. **Create a Pull Zone Middleware Edge Script** from `src/middleware.ts` with default origin `https://relay.divine.video`. Use the local standalone server for comparison.
 2. **Set staging environment variable** (staging only — remove before production cutover if sharing the Pull Zone across multiple hosts):
-   - `PUBLIC_HOST_OVERRIDE=api.divine.video` so requests arriving on `*.bunny.run` or `*.b-cdn.net` execute the exact `api.divine.video` routing rules (`mobile_api`, `sound_proxy`, `funnelcake_api`).
+   - `PUBLIC_HOST_OVERRIDE=api.divine.video` so requests arriving on `*.bunny.run` or `*.b-cdn.net` execute the exact `api.divine.video` routing rules (`mobile_api`, `sound_proxy`, `funnelcake_api`, `chat_api`).
 3. **Configure the fronting Bunny Pull Zone** to match Fastly's cache contract:
    - **Network Tier:** Standard (global PoPs covering North America, Europe, Asia-Pacific, and Oceania).
    - **Serve Stale:** Enable `UseStaleWhileUpdating` (`stale-while-revalidate`) and `UseStaleWhileOffline` (`stale-if-error`).
    - **Request Coalescing:** Enable to collapse concurrent cache misses against ClickHouse.
    - **Cache-Control / Smart Cache:** Honor origin `Cache-Control` / `CDN-Cache-Control` for `application/json` (do not restrict caching to static extensions).
-   - **Run script before cache:** Enable [before-cache execution](https://bunny.net/docs/scripting/before-cache). The deploy script verifies this setting before retiring the legacy nutzap URL rule. The client hook uses the same parsed request and path predicate as the Bunny proxy. It fetches kind-10019 data directly, so existing cache entries, stale fallback, and Pull Zone request coalescing are skipped. The hook also rejects blocked Reflectionbot requests before cache lookup. For public cacheable GETs on the apex sites and Funnelcake API paths, it removes the five standard campaign fields (`utm_source`, `utm_medium`, `utm_campaign`, `utm_term`, `utm_content`), `fbclid` and `gclid` from the request used for cache lookup and forwarding. The browser URL stays intact. Verify a warmed `/api/videos?limit=5` also hits with `&utm_source=test` while a different limit stays separate.
+   - **Run script before cache:** Enable [before-cache execution](https://bunny.net/docs/scripting/before-cache). The deploy script verifies this setting before retiring the legacy nutzap URL rule. The client hook uses the same parsed request and path predicates as the Bunny proxy. It fetches kind-10019 data and Rooms history directly, bypassing cached copies, stale fallback, and Pull Zone request coalescing. The hook also rejects blocked Reflectionbot requests before cache lookup. For public cacheable GETs on the apex sites and Funnelcake API paths, it removes the five standard campaign fields (`utm_source`, `utm_medium`, `utm_campaign`, `utm_term`, `utm_content`), `fbclid` and `gclid` from the request used for cache lookup and forwarding. The browser URL stays intact. Verify a warmed `/api/videos?limit=5` also hits with `&utm_source=test` while a different limit stays separate.
    - **Edge Rules (pre-cache bypasses, essential for Middleware mode):** `bunny/deploy_bunny.py` creates and reconciles these (rules prefixed `divine-router:`); the script is the source of truth.
      - Bypass cache when the `Authorization` or `X-Pubkey` request header is present, and mark those responses `Cache-Control: private, no-store`.
      - Bypass cache for scraper and assistant User-Agents using case-insensitive Lua patterns. The script still decides whether a request is blocked and applies the host, method, and path exceptions.
