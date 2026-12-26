@@ -283,10 +283,6 @@ export function apiBackendFor(host: string, method: string, path: string): Backe
     return SOUND_PROXY_BACKEND;
   }
 
-  if (isRoomEventsRoute(host, method, path)) {
-    return CHAT_API_BACKEND;
-  }
-
   return FUNNELCAKE_API_BACKEND;
 }
 
@@ -363,6 +359,10 @@ export function backendHostFor(backend: BackendName | string): string {
 }
 
 export function routeDecisionFor(host: string, method: string, path: string): RouteDecision {
+  if (isRoomEventsRoute(host, method, path)) {
+    return { kind: "Passthrough", backend: CHAT_API_BACKEND };
+  }
+
   if (isCandidateHost(host)) {
     return { kind: "Passthrough", backend: CANDIDATE_API_BACKEND };
   }

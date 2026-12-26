@@ -487,21 +487,30 @@ Deno.test("API backend routing: mobile_api, sound_proxy, and Funnelcake fallback
 });
 
 Deno.test("chat room history routes to the chat API on the canonical API host only", () => {
-  assertEquals(apiBackendFor(CANONICAL_API_HOST, "GET", "/api/rooms/events"), CHAT_API_BACKEND);
+  assertEquals(routeDecisionFor(CANONICAL_API_HOST, "GET", "/api/rooms/events"), {
+    kind: "Passthrough", backend: CHAT_API_BACKEND,
+  });
   assertEquals(backendHostFor(CHAT_API_BACKEND), CHAT_API_BACKEND_HOST);
   for (const path of ["/api/rooms", "/api/rooms/events/", "/api/rooms/events/extra", "/v1/reports", "/v1/decisions"]) {
-    assertEquals(apiBackendFor(CANONICAL_API_HOST, "GET", path), FUNNELCAKE_API_BACKEND);
+    assertEquals(routeDecisionFor(CANONICAL_API_HOST, "GET", path), {
+      kind: "Passthrough", backend: FUNNELCAKE_API_BACKEND,
+    });
   }
   for (const method of ["POST", "PUT", "DELETE", "HEAD", "OPTIONS"]) {
-    assertEquals(apiBackendFor(CANONICAL_API_HOST, method, "/api/rooms/events"), FUNNELCAKE_API_BACKEND);
+    assertEquals(routeDecisionFor(CANONICAL_API_HOST, method, "/api/rooms/events"), {
+      kind: "Passthrough", backend: FUNNELCAKE_API_BACKEND,
+    });
   }
-  assertEquals(apiBackendFor("api.dvines.org", "GET", "/api/rooms/events"), FUNNELCAKE_API_BACKEND);
+  assertEquals(routeDecisionFor("api.dvines.org", "GET", "/api/rooms/events"), {
+    kind: "Passthrough", backend: FUNNELCAKE_API_BACKEND,
+  });
 });
 
 Deno.test("chat room history reaches the origin before Bunny can look for a cached copy", async () => {
   const query = `?author=${"a".repeat(64)}&kind=1059&limit=200`;
   const request = new Request(`https://api.divine.video/api/rooms/events${query}`, {
     headers: {
+      host: "api.Divine.Video",
       authorization: "Bearer fixture",
       cookie: "session=fixture",
       "x-pubkey": "fixture",
