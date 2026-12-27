@@ -26,7 +26,6 @@ import {
   FUNNELCAKE_API_BACKEND,
   FUNNELCAKE_BACKEND_HOST,
   honorsOriginStaleIfError,
-  INVITE_BACKEND,
   isCandidateHost,
   isPublicDivineHost,
   isRetiredSystemSubdomain,
@@ -387,6 +386,8 @@ Deno.test("host classification: apex, ports, system, retired, usernames, multi-l
   }
   assertEquals(isRetiredSystemSubdomain("stream"), true);
   assertEquals(isRetiredSystemSubdomain("STREAM"), true);
+  assertEquals(isRetiredSystemSubdomain("invite"), true);
+  assertEquals(isRetiredSystemSubdomain("INVITE"), true);
   assertEquals(isRetiredSystemSubdomain("media"), false);
 });
 
@@ -730,9 +731,9 @@ Deno.test("routeDecisionFor maps apex, ActivityPub, system, and username routes"
     kind: "Passthrough",
     backend: BLOSSOM_BACKEND,
   });
-  assertEquals(routeDecisionFor("invite.divine.video", "GET", "/"), {
-    kind: "Passthrough",
-    backend: INVITE_BACKEND,
+  assertEquals(routeDecisionFor("invite.divine.video", "GET", "/"), { kind: "RetiredSystem" });
+  assertEquals(routeDecisionFor("invite.dvines.org", "GET", "/v1/client-config"), {
+    kind: "RetiredSystem",
   });
   assertEquals(routeDecisionFor("stream.divine.video", "GET", "/"), { kind: "RetiredSystem" });
   assertEquals(routeDecisionFor("alice.divine.video", "GET", "/"), {

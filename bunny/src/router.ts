@@ -3,7 +3,6 @@
 
 export const MAIN_BACKEND = "main_site" as const;
 export const BLOSSOM_BACKEND = "blossom" as const;
-export const INVITE_BACKEND = "invite_service" as const;
 export const FUNNELCAKE_API_BACKEND = "funnelcake_api" as const;
 export const CANDIDATE_API_BACKEND = "funnelcake_candidate" as const;
 export const MOBILE_API_BACKEND = "mobile_api" as const;
@@ -16,7 +15,6 @@ export const NAME_SERVER_BACKEND = "name_server" as const;
 export type BackendName =
   | typeof MAIN_BACKEND
   | typeof BLOSSOM_BACKEND
-  | typeof INVITE_BACKEND
   | typeof FUNNELCAKE_API_BACKEND
   | typeof CANDIDATE_API_BACKEND
   | typeof MOBILE_API_BACKEND
@@ -28,7 +26,6 @@ export type BackendName =
 
 export const MAIN_BACKEND_HOST = "inherently-ethical-gelding.edgecompute.app";
 export const BLOSSOM_BACKEND_HOST = "separately-robust-roughy.edgecompute.app";
-export const INVITE_BACKEND_HOST = "adversely-polished-yak.edgecompute.app";
 export const FUNNELCAKE_BACKEND_HOST = "relay.divine.video";
 export const CANDIDATE_BACKEND_HOST = "relay2.divine.video";
 export const MOBILE_API_BACKEND_HOST = "api-relay-prod.divine.video";
@@ -57,8 +54,7 @@ export const EDGE_STALE_IF_ERROR_SECS = 24 * 60 * 60;
 export const API_FALLBACK_TTL_SECS = 30;
 
 export const BLOSSOM_SUBDOMAINS: ReadonlySet<string> = new Set(["media", "blossom"]);
-export const INVITE_SUBDOMAINS: ReadonlySet<string> = new Set(["invite"]);
-export const RETIRED_SYSTEM_SUBDOMAINS: readonly string[] = ["stream"];
+export const RETIRED_SYSTEM_SUBDOMAINS: readonly string[] = ["stream", "invite"];
 
 export const SYSTEM_SUBDOMAINS: ReadonlySet<string> = new Set([
   "www",
@@ -335,8 +331,6 @@ export function backendHostFor(backend: BackendName | string): string {
       return MAIN_BACKEND_HOST;
     case BLOSSOM_BACKEND:
       return BLOSSOM_BACKEND_HOST;
-    case INVITE_BACKEND:
-      return INVITE_BACKEND_HOST;
     case FUNNELCAKE_API_BACKEND:
       return FUNNELCAKE_BACKEND_HOST;
     case CANDIDATE_API_BACKEND:
@@ -396,9 +390,6 @@ export function routeDecisionFor(host: string, method: string, path: string): Ro
       }
       if (BLOSSOM_SUBDOMAINS.has(hostType.subdomain)) {
         return { kind: "Passthrough", backend: BLOSSOM_BACKEND };
-      }
-      if (INVITE_SUBDOMAINS.has(hostType.subdomain)) {
-        return { kind: "Passthrough", backend: INVITE_BACKEND };
       }
       if (hostType.subdomain === "api") {
         return { kind: "Passthrough", backend: apiBackendFor(host, method, path) };
