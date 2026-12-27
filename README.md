@@ -15,7 +15,7 @@ published on its own as a Fastly Compute service, independent of
 - **Subdomain routing** — classifies each host as an apex domain, a reserved system
   subdomain, a username subdomain, or a deeper multi-level host, and routes
   accordingly.
-- **Per-service backends** — sends media, invite, and API traffic to dedicated
+- **Per-service backends** — sends media and API traffic to dedicated
   backends while everything else falls through to the main site.
 - **WebFinger** — serves `/.well-known/webfinger` for `acct:user@divine.video`
   directly from the username KV store (RFC 7033 JRD), with proper 404s for unknown
@@ -58,12 +58,11 @@ Reserved single-level subdomains are routed by name:
 | Subdomain | Backend |
 | --- | --- |
 | `media`, `blossom` | Blossom / media server |
-| `invite` | Invite faucet service |
 | `api2` | Isolated candidate Funnelcake via `relay2.divine.video`, uncached |
 | `relay2` | Reserved for the direct candidate WebSocket origin; candidate passthrough if it reaches Fastly |
 | `api` | Funnelcake API; on `api.divine.video` only, the exact mobile API routes and sound library paths below use the mobile API and sound proxy backends |
 | `www`, `cdn`, `admin`, `support`, `relay`, `analytics`, `funnel`, `gateway`, `names`, `login`, `pds`, `feed`, `labeler` | Main site |
-| `stream` | Retired. Router returns `410 Gone` and does not passthrough. |
+| `stream`, `invite` | Retired. Router returns `410 Gone` and does not passthrough. |
 
 ### Username subdomains (`alice.divine.video`, `alice.dvines.org`)
 
@@ -156,7 +155,6 @@ Backends are declared in `fastly.toml` for both the local server and Fastly setu
 | `main_site` | Main Divine web app |
 | `username_handler` | Username / profile origin |
 | `blossom` | Blossom media server |
-| `invite_service` | Invite faucet |
 | `funnelcake_api` | API origin (`relay.divine.video`) |
 | `funnelcake_candidate` | Candidate origin (`relay2.divine.video`); public `api2.divine.video` requests keep their original host for authentication |
 | `mobile_api` | Mobile-facing moderation and support identity API |

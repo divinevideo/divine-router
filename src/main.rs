@@ -12,7 +12,6 @@ use std::time::Duration;
 
 const MAIN_BACKEND: &str = "main_site";
 const BLOSSOM_BACKEND: &str = "blossom";
-const INVITE_BACKEND: &str = "invite_service";
 const FUNNELCAKE_API_BACKEND: &str = "funnelcake_api";
 const CANDIDATE_API_BACKEND: &str = "funnelcake_candidate";
 const MOBILE_API_BACKEND: &str = "mobile_api";
@@ -366,12 +365,9 @@ fn api_backend_for(host: &str, method: &str, path: &str) -> &'static str {
 // Subdomains that route to blossom/media server
 const BLOSSOM_SUBDOMAINS: &[&str] = &["media", "blossom"];
 
-// Subdomains that route to invite faucet service
-const INVITE_SUBDOMAINS: &[&str] = &["invite"];
-
 // Reserved system hosts that must not become usernames, but no longer
 // passthrough. Keep these in SYSTEM_SUBDOMAINS so they stay HostType::System.
-const RETIRED_SYSTEM_SUBDOMAINS: &[&str] = &["stream"];
+const RETIRED_SYSTEM_SUBDOMAINS: &[&str] = &["stream", "invite"];
 
 // System subdomains that should passthrough to origin
 const SYSTEM_SUBDOMAINS: &[&str] = &[
@@ -513,13 +509,10 @@ fn route_request(req: Request) -> Result<Response, Error> {
         HostType::System(subdomain) => {
             // Route to appropriate backend based on subdomain
             let blossom_set: HashSet<&str> = BLOSSOM_SUBDOMAINS.iter().copied().collect();
-            let invite_set: HashSet<&str> = INVITE_SUBDOMAINS.iter().copied().collect();
             if is_retired_system_subdomain(&subdomain) {
                 Ok(retired_system_response())
             } else if blossom_set.contains(subdomain.as_str()) {
                 passthrough(req, BLOSSOM_BACKEND, &host)
-            } else if invite_set.contains(subdomain.as_str()) {
-                passthrough(req, INVITE_BACKEND, &host)
             } else if subdomain == "api" {
                 let backend = api_backend_for(&host, req.get_method_str(), &path);
                 passthrough(req, backend, &host)
@@ -648,7 +641,6 @@ fn is_owned_apex_domain(hostname: &str) -> bool {
 // Backend host headers - must match what the backend expects
 const MAIN_BACKEND_HOST: &str = "inherently-ethical-gelding.edgecompute.app";
 const BLOSSOM_BACKEND_HOST: &str = "separately-robust-roughy.edgecompute.app";
-const INVITE_BACKEND_HOST: &str = "adversely-polished-yak.edgecompute.app";
 const FUNNELCAKE_BACKEND_HOST: &str = "relay.divine.video";
 const CANDIDATE_BACKEND_HOST: &str = "relay2.divine.video";
 const MOBILE_API_BACKEND_HOST: &str = "api-relay-prod.divine.video";
@@ -667,7 +659,6 @@ fn backend_host_for(backend: &str) -> &'static str {
     match backend {
         MAIN_BACKEND => MAIN_BACKEND_HOST,
         BLOSSOM_BACKEND => BLOSSOM_BACKEND_HOST,
-        INVITE_BACKEND => INVITE_BACKEND_HOST,
         FUNNELCAKE_API_BACKEND => FUNNELCAKE_BACKEND_HOST,
         CANDIDATE_API_BACKEND => CANDIDATE_BACKEND_HOST,
         MOBILE_API_BACKEND => MOBILE_API_BACKEND_HOST,
@@ -2923,7 +2914,7 @@ mod tests {
     }
 
     #[test]
-    fn test_classify_host_invite_subdomain() {
+    fn test_invite_host_is_retired_not_a_username() {
         assert_eq!(
             classify_host("invite.divine.video"),
             HostType::System("invite".to_string())
@@ -2932,6 +2923,8 @@ mod tests {
             classify_host("invite.dvines.org"),
             HostType::System("invite".to_string())
         );
+        assert!(is_retired_system_subdomain("invite"));
+        assert!(is_retired_system_subdomain("INVITE"));
     }
 
     #[test]
@@ -2941,7 +2934,6 @@ mod tests {
         for backend in [
             MAIN_BACKEND,
             BLOSSOM_BACKEND,
-            INVITE_BACKEND,
             FUNNELCAKE_API_BACKEND,
             CANDIDATE_API_BACKEND,
             MOBILE_API_BACKEND,
@@ -2961,6 +2953,9 @@ mod tests {
                 "missing setup backend definition for {backend}"
             );
         }
+
+        assert!(!fastly_toml.contains("[local_server.backends.invite_service]"));
+        assert!(!fastly_toml.contains("[setup.backends.invite_service]"));
     }
 
     #[test]

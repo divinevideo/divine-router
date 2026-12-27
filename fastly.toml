@@ -21,9 +21,6 @@ service_id = "76fTayX6mBKa8faLeZ1fet"
     [local_server.backends.blossom]
       url = "https://separately-robust-roughy.edgecompute.app"
 
-    [local_server.backends.invite_service]
-      url = "https://adversely-polished-yak.edgecompute.app"
-
     [local_server.backends.funnelcake_api]
       url = "https://relay.divine.video"
 
@@ -68,10 +65,6 @@ service_id = "76fTayX6mBKa8faLeZ1fet"
 
     [setup.backends.blossom]
       address = "separately-robust-roughy.edgecompute.app"
-      port = 443
-
-    [setup.backends.invite_service]
-      address = "adversely-polished-yak.edgecompute.app"
       port = 443
 
     [setup.backends.funnelcake_api]
