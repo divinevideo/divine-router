@@ -68,7 +68,8 @@ curl -H 'Host: api.divine.video' http://127.0.0.1:8787/api/videos
 
 ### Prepare an isolated web Pull Zone
 
-Use a dedicated middleware script and a same-named Pull Zone with only its
+Replace `WEB_ZONE_NAME` with the name of a dedicated middleware script and a
+same-named Pull Zone with only its
 system hostname. The origin must be the HTTPS web backend from
 `src/router.ts`. This keeps the existing web renderer on Fastly for cache
 misses. Keep the API and media on their own zones.
@@ -78,7 +79,7 @@ and publishes the middleware**. It leaves public DNS and certificates alone.
 
 ```bash
 (cd bunny && deno task bundle:middleware)
-python3 bunny/deploy_bunny.py --name divine-router-wildcard --mode middleware \
+python3 bunny/deploy_bunny.py --name WEB_ZONE_NAME --mode middleware \
   --bundle bunny/dist/middleware.js --prepare-web
 ```
 
@@ -88,6 +89,9 @@ and query isolation, pre-cache execution, managed rule enablement and the
 saved script variables before publishing. A failed check can leave partial
 settings on the isolated zone. Inspect the reported setting and correct it
 before retrying. Once a custom hostname is attached the command refuses to run.
+On web zones the deployment helper also sets `Cache-Control: private, no-store`
+on discovery, ActivityPub, docs and short-link bypasses. A zero cache time alone
+can produce `public, max-age=0` downstream.
 
 Before moving a hostname, save its DNS records and TTL. Verify the system
 hostname first, then provision the intended hostname and certificate separately.
@@ -95,7 +99,7 @@ Use `curl --connect-to` to send the actual public hostname and TLS server name
 to Bunny before changing DNS. Run this check once the apex certificate is in place.
 
 ```bash
-curl --connect-to divine.video:443:divine-router-wildcard.b-cdn.net:443 \
+curl --connect-to divine.video:443:WEB_ZONE_NAME.b-cdn.net:443 \
   --compressed -D - -o /dev/null https://divine.video/
 ```
 

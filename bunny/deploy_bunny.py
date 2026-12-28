@@ -557,6 +557,20 @@ def configure_api_pull_zone(
         },
     ]
 
+    # OverrideCacheTime=0 alone rewrites no-store to public, max-age=0.
+    # Preserve the browser policy on web zones, including subsequent deployments.
+    if pz.get("OriginUrl") == WEB_ORIGIN:
+        for rule in desired_rules:
+            if rule["Description"].startswith((
+                "divine-router: bypass cache for well-known, AP, and docs routes",
+                "divine-router: bypass cache for short links ",
+            )):
+                rule.setdefault("ExtraActions", []).append({
+                    "ActionType": 5,
+                    "ActionParameter1": "Cache-Control",
+                    "ActionParameter2": "private, no-store",
+                })
+
     desired_descriptions = {r["Description"] for r in desired_rules}
     for desc, existing in existing_rules.items():
         if desc and desc.startswith("divine-router:") and desc not in desired_descriptions:

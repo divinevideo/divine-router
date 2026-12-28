@@ -110,6 +110,21 @@ class DeployBunnyTests(unittest.TestCase):
         self.assertTrue(any(path.endswith("/publish") for _, path, _ in client.calls))
         self.assertFalse(any("addHostname" in path for _, path, _ in client.calls))
 
+    def test_web_redeploy_preserves_no_store_for_discovery_and_short_links(self):
+        for web in (True, False):
+            client = self.web_client()
+            if not web:
+                client.pull_zone["OriginUrl"] = "https://relay.divine.video"
+            deploy_bunny.configure_api_pull_zone(client, 7, middleware_script_id=1)
+            rules = [body for _, path, body in client.calls if path.endswith("/edgerules/addOrUpdate")]
+            targeted = [r for r in rules if "well-known" in r["Description"] or "short links" in r["Description"]]
+            self.assertEqual(len(targeted), 5)
+            for rule in targeted:
+                self.assertEqual(rule["ActionParameter1"], "0")
+                self.assertEqual(rule.get("ExtraActions", []), [{
+                    "ActionType": 5, "ActionParameter1": "Cache-Control", "ActionParameter2": "private, no-store",
+                }] if web else [])
+
     def test_web_preparation_refuses_other_targets_before_writes(self):
         for change in (
             {"Hostnames": [{"Value": "api.divine.video", "IsSystemHostname": False}]},
