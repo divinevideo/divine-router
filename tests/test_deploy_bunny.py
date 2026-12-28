@@ -117,13 +117,24 @@ class DeployBunnyTests(unittest.TestCase):
                 client.pull_zone["OriginUrl"] = "https://relay.divine.video"
             deploy_bunny.configure_api_pull_zone(client, 7, middleware_script_id=1)
             rules = [body for _, path, body in client.calls if path.endswith("/edgerules/addOrUpdate")]
-            targeted = [r for r in rules if "well-known" in r["Description"] or "short links" in r["Description"]]
-            self.assertEqual(len(targeted), 5)
-            for rule in targeted:
+            by_pattern = {
+                pattern: rule for rule in rules for trigger in rule["Triggers"]
+                for pattern in trigger["PatternMatches"]
+            }
+            routes = ["*://*/.well-known/*", "*://*/ap", "*://*/ap/*", "*://*/nodeinfo",
+                      "*://*/nodeinfo/*", "*://*/api/docs*"]
+            if web:
+                routes.extend(["*://*/ap?*", "*://*/nodeinfo?*"])
+            for host in ("divine.video", "www.divine.video"):
+                for path in ("/l", "/api/links"):
+                    routes.extend(f"*://{host}{path}{tail}" for tail in ("", "?*", "/*"))
+            for route in routes:
+                rule = by_pattern[route]
                 self.assertEqual(rule["ActionParameter1"], "0")
                 self.assertEqual(rule.get("ExtraActions", []), [{
                     "ActionType": 5, "ActionParameter1": "Cache-Control", "ActionParameter2": "private, no-store",
-                }] if web else [])
+                }] if web else [], route)
+            self.assertFalse(by_pattern["*://*/api/sounds/*/videos?*"].get("ExtraActions"))
 
     def test_web_preparation_refuses_other_targets_before_writes(self):
         for change in (

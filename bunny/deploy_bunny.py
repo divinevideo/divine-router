@@ -251,6 +251,7 @@ def configure_api_pull_zone(
         raise RuntimeError("Pull Zone did not confirm the payment middleware is enabled before cache lookup")
     existing_rules = {r.get("Description"): r for r in (pz.get("EdgeRules") or [])}
 
+    web_zone = pz.get("OriginUrl") == WEB_ORIGIN
     desired_rules: List[Dict[str, Any]] = [
         *build_scraper_bypass_rules(),
         # The response's no-store policy does not separate in-flight requests.
@@ -550,7 +551,7 @@ def configure_api_pull_zone(
                     "PatternMatchingType": 0,  # MatchAny
                     "PatternMatches": [
                         "*://*/api/sounds/*/videos?*",
-                        "*://*/nodeinfo/*",
+                        *([] if web_zone else ["*://*/nodeinfo/*"]),
                     ],
                 },
             ],
@@ -559,12 +560,16 @@ def configure_api_pull_zone(
 
     # OverrideCacheTime=0 alone rewrites no-store to public, max-age=0.
     # Preserve the browser policy on web zones, including subsequent deployments.
-    if pz.get("OriginUrl") == WEB_ORIGIN:
+    if web_zone:
         for rule in desired_rules:
-            if rule["Description"].startswith((
-                "divine-router: bypass cache for well-known, AP, and docs routes",
-                "divine-router: bypass cache for short links ",
-            )):
+            discovery = rule["Description"] == "divine-router: bypass cache for well-known, AP, and docs routes"
+            if discovery:
+                # Each trigger accepts at most five patterns.
+                rule["Triggers"].append({
+                    "Type": 0, "PatternMatchingType": 0,
+                    "PatternMatches": ["*://*/nodeinfo/*", "*://*/nodeinfo?*", "*://*/ap?*"],
+                })
+            if discovery or rule["Description"].startswith("divine-router: bypass cache for short links "):
                 rule.setdefault("ExtraActions", []).append({
                     "ActionType": 5,
                     "ActionParameter1": "Cache-Control",
