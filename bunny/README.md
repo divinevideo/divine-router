@@ -32,7 +32,7 @@ curl -H 'Host: rabble.divine.video' http://127.0.0.1:8787/.well-known/nostr.json
 curl -H 'Host: api.divine.video' http://127.0.0.1:8787/api/videos
 ```
 
-## Phase 1 Staging Setup (`api.divine.video` on Bunny)
+## API Pull Zone setup (`api.divine.video` on Bunny)
 
 `api.divine.video` has **zero Fastly backend or KV dependencies**. Its upstreams include `relay.divine.video`, `relay2.divine.video`, `api-relay-prod.divine.video`, `sounds.divine.video` and `chat-relay.divine.video`.
 
@@ -57,7 +57,7 @@ curl -H 'Host: api.divine.video' http://127.0.0.1:8787/api/videos
      - Bypass cache for short links (`/l`, `/l/*`, `/api/links`, `/api/links/*` on `divine.video` and `www.divine.video`).
      - Bypass cache for non-`GET` methods (`POST`, `PUT`, `PATCH`, `DELETE`, `OPTIONS`) and `HEAD`.
 4. **Before production without `PUBLIC_HOST_OVERRIDE`:** verify on hosted Bunny that `onClientRequest` and `onOriginRequest` see the incoming `Host` header. Bunny documents the middleware request URL as the origin URL, so the client hook needs the incoming header to identify the public API host. Also verify that `onOriginResponse` receives the rewritten origin request carrying the router-set `X-Original-Host`. Set `ROUTER_HOP_TOKEN` (a random secret, set in the Bunny dashboard rather than on the `deploy_bunny.py` command line) so the hop marker matches across isolates. Run the Pull Zone probe afterwards to verify native `HIT`s across `Accept-Encoding` variants.
-5. **Optional Phase 2 (`divine.video` + `*.divine.video`):**
+5. **Web and profile prerequisites for `divine.video` and `*.divine.video`**
    - For direct username reads, deploy [the matched-handle lookup](https://github.com/divinevideo/divine-name-server/pull/134) first. Confirm an active fixture returns its stored `username_canonical`, public key and relay hints, a missing fixture returns HTTP 404 with `application/json` and `"ok": false`, and only a ready AT Protocol identity returns a DID. A plain 404 means the endpoint is unavailable.
    - Set `USERNAME_SOURCE=name-server` on the wildcard middleware. This takes precedence over database settings. The router calls `https://names.divine.video/api/username/lookup/<name>` for profiles, NIP-05, WebFinger and AT Protocol discovery. The name server owns alias resolution. Unknown nonempty settings or an explicit `database` setting without both database credentials prevent the script from starting and affect all routes. Leaving the setting unset keeps automatic database selection.
    - Keep syncing usernames to Fastly KV. The web origin reads that store to render profile pages, including when the edge uses direct name-server lookups.
@@ -66,7 +66,49 @@ curl -H 'Host: api.divine.video' http://127.0.0.1:8787/api/videos
    - Alternatively, provision a replicated **Bunny Database** (`usernames` table), set `BUNNY_DB_URL` + `BUNNY_DB_TOKEN`, and sync writes from `divine-name-server`. To roll back from direct lookups, switch traffic back to the previous router before removing `USERNAME_SOURCE` unless that replica is current.
    - For wildcard `*.divine.video` TLS while DNS remains on Cloudflare, automate ACME DNS-01 cert upload via the Bunny Pull Zone API (or move DNS to Bunny DNS for native wildcard Let's Encrypt).
 
-### Deploying
+### Prepare an isolated web Pull Zone
+
+Use a dedicated middleware script and a same-named Pull Zone with only its
+system hostname. The origin must be the HTTPS web backend from
+`src/router.ts`. This keeps the existing web renderer on Fastly for cache
+misses. Keep the API and media on their own zones.
+
+From the repository root, the following command **updates the isolated zone
+and publishes the middleware**. It leaves public DNS and certificates alone.
+
+```bash
+(cd bunny && deno task bundle:middleware)
+python3 bunny/deploy_bunny.py --name divine-router-wildcard --mode middleware \
+  --bundle bunny/dist/middleware.js --prepare-web
+```
+
+The command clears the preview hostname override, selects direct name-server
+lookups, sets the web origin and enables TLS verification. It checks hostname
+and query isolation, pre-cache execution, managed rule enablement and the
+saved script variables before publishing. A failed check can leave partial
+settings on the isolated zone. Inspect the reported setting and correct it
+before retrying. Once a custom hostname is attached the command refuses to run.
+
+Before moving a hostname, save its DNS records and TTL. Verify the system
+hostname first, then provision the intended hostname and certificate separately.
+Use `curl --connect-to` to send the actual public hostname and TLS server name
+to Bunny before changing DNS. Run this check once the apex certificate is in place.
+
+```bash
+curl --connect-to divine.video:443:divine-router-wildcard.b-cdn.net:443 \
+  --compressed -D - -o /dev/null https://divine.video/
+```
+
+Compare the apex, www redirect including query, a profile, a missing handle,
+and the identity routes above against the current edge. Check that a repeated
+versioned asset gives a native HIT with identical decoded bytes. Compare HTML
+latency separately. Browser and crawler templates vary by client class and stay
+uncached. Verify short links and payment discovery without following redirects.
+Move only verified names. Preserve explicit API, media, relay and login records.
+To roll back, restore each changed DNS record and verify the previous responses
+before disconnecting the zone.
+
+### Deploying API middleware
 
 Bundle, then deploy with `bunny/deploy_bunny.py` (reads `BUNNY_API_KEY` or `~/.config/divine-cdn/bunny-api-key`; never prints it):
 

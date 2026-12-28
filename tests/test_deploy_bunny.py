@@ -23,6 +23,7 @@ class FakeClient:
         self.pull_zone = pull_zone or {"Id": 7, "Hostnames": [], "EdgeRules": []}
         self.variables = variables or []
         self.calls = []
+        self.release = 1
         self.ignored_pull_zone_fields = ignored_pull_zone_fields
         self.linked_pull_zones = [{"Id": 7}] if linked_pull_zones is None else linked_pull_zones
 
@@ -30,8 +31,20 @@ class FakeClient:
         self.calls.append((method, path, body))
         if method == "GET" and path == "/compute/script":
             return {"Items": self.scripts}
+        if method == "POST" and path.endswith("/publish"):
+            self.release += 1
+        if method == "POST" and "/variables/" in path:
+            if path.endswith("/add"):
+                self.variables.append({**body, "Id": len(self.variables) + 100})
+            else:
+                next(v for v in self.variables if path.endswith(f"/{v['Id']}")).update(body)
+        if method == "POST" and path.endswith("/edgerules/addOrUpdate"):
+            self.pull_zone["EdgeRules"].append(body)
         if method == "GET" and path.startswith("/compute/script/"):
-            return {"Id": 1, "Name": "x", "EdgeScriptVariables": self.variables, "LinkedPullZones": self.linked_pull_zones}
+            return {
+                "Id": 1, "Name": "x", "ScriptType": 2, "CurrentReleaseId": self.release,
+                "EdgeScriptVariables": self.variables, "LinkedPullZones": self.linked_pull_zones,
+            }
         if method == "POST" and path == "/pullzone/7":
             self.pull_zone.update(
                 {key: value for key, value in body.items() if key not in self.ignored_pull_zone_fields}
@@ -56,7 +69,7 @@ class DeployBunnyTests(unittest.TestCase):
             }),
         ])
 
-    def _run(self, client, mode, code=None):
+    def _run(self, client, mode, code=None, extra=()):
         if code is None:
             code = (
                 "BunnySDK.net.http.servePullZone().onClientRequest(ctx => ctx.request)"
@@ -68,7 +81,86 @@ class DeployBunnyTests(unittest.TestCase):
             with mock.patch.object(deploy_bunny, "load_api_key", return_value="k"), mock.patch.object(
                 deploy_bunny, "BunnyClient", return_value=client
             ), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                return deploy_bunny.main(["--name", "x", "--mode", mode, "--bundle", bundle.name])
+                return deploy_bunny.main(["--name", "x", "--mode", mode, "--bundle", bundle.name, *extra])
+
+    def web_client(self):
+        client = FakeClient(
+            scripts=[{"Id": 1, "Name": "x", "ScriptType": 2}],
+            pull_zone={
+                "Id": 7, "Name": "x", "MiddlewareScriptId": 1, "EdgeRules": [],
+                "OriginUrl": "https://inherently-ethical-gelding.edgecompute.app",
+                "Hostnames": [{"Value": "x.b-cdn.net", "IsSystemHostname": True}],
+            },
+            variables=[{"Id": 9, "Name": "PUBLIC_HOST_OVERRIDE", "DefaultValue": "divine.video"}],
+        )
+        return client
+
+    def prepare_web(self, client, *args):
+        return self._run(client, "middleware", extra=["--prepare-web", *args])
+
+    def test_prepares_isolated_web_zone_and_clears_preview_override(self):
+        client = self.web_client()
+        self.assertEqual(self.prepare_web(client), 0)
+        values = {v["Name"]: v["DefaultValue"] for v in client.variables}
+        self.assertEqual(values["PUBLIC_HOST_OVERRIDE"], "")
+        self.assertEqual(values["USERNAME_SOURCE"], "name-server")
+        self.assertEqual(values["PULL_ZONE_ORIGIN_URL"], client.pull_zone["OriginUrl"])
+        self.assertIs(client.pull_zone["VerifyOriginSSL"], True)
+        self.assertIs(client.pull_zone["EnableHostnameVary"], True)
+        self.assertTrue(any(path.endswith("/publish") for _, path, _ in client.calls))
+        self.assertFalse(any("addHostname" in path for _, path, _ in client.calls))
+
+    def test_web_preparation_refuses_other_targets_before_writes(self):
+        for change in (
+            {"Hostnames": [{"Value": "api.divine.video", "IsSystemHostname": False}]},
+            {"Hostnames": []}, {"Name": "other"}, {"MiddlewareScriptId": 2},
+            {"OriginUrl": "https://relay.divine.video"},
+        ):
+            with self.subTest(change=change):
+                client = self.web_client()
+                client.pull_zone.update(change)
+                self.assertEqual(self.prepare_web(client), 2)
+                self.assertTrue(all(method == "GET" for method, _, _ in client.calls))
+        for field in ("scripts", "linked_pull_zones"):
+            client = self.web_client()
+            setattr(client, field, [])
+            self.assertEqual(self.prepare_web(client), 2)
+            self.assertTrue(all(method == "GET" for method, _, _ in client.calls))
+
+    def test_web_preparation_rejects_host_and_setting_overrides(self):
+        for args in (("--hostname", "divine.video"), ("--env", "PUBLIC_HOST_OVERRIDE=divine.video"),
+                     ("--origin", "https://relay.divine.video"), ("--load-free-cert",)):
+            client = self.web_client()
+            with self.subTest(args=args), self.assertRaises(SystemExit):
+                self.prepare_web(client, *args)
+            self.assertEqual(client.calls, [])
+
+    def test_web_preparation_requires_a_new_release_and_enabled_rules(self):
+        for ignored in ("/publish", "/edgerules/addOrUpdate"):
+            client = self.web_client()
+            original = client.request
+
+            def ignore_write(method, path, body=None):
+                if method == "POST" and path.endswith(ignored):
+                    return {}
+                return original(method, path, body)
+
+            with self.subTest(ignored=ignored), mock.patch.object(client, "request", side_effect=ignore_write):
+                self.assertEqual(self.prepare_web(client), 2)
+                if ignored != "/publish":
+                    self.assertFalse(any(path.endswith("/publish") for _, path, _ in client.calls))
+
+    def test_web_preparation_checks_settings_before_publish(self):
+        for field in ("VerifyOriginSSL", "EnableHostnameVary", "EdgeScriptExecutionPhase", "QueryStringVaryParameters"):
+            with self.subTest(field=field):
+                client = self.web_client()
+                client.ignored_pull_zone_fields = (field,)
+                self.assertEqual(self.prepare_web(client), 2)
+                self.assertFalse(any(path.endswith("/publish") for _, path, _ in client.calls))
+        client = self.web_client()
+        with mock.patch.object(deploy_bunny, "upsert_env_vars"):
+            self.assertEqual(self.prepare_web(client), 2)
+        self.assertFalse(any(path.endswith("/publish") for _, path, _ in client.calls))
 
     def test_pull_zone_cache_key_varies_on_public_hostname(self):
         client = FakeClient()

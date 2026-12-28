@@ -40,6 +40,7 @@ SCRIPT_TYPE_MAP = {
     "middleware": 2,
 }
 PRE_CACHE_EXECUTION_PHASE = 2
+WEB_ORIGIN = "https://inherently-ethical-gelding.edgecompute.app"
 
 
 def load_api_key() -> str:
@@ -209,6 +210,7 @@ def configure_api_pull_zone(
     pull_zone_id: int,
     *,
     middleware_script_id: int,
+    prepare_web: bool = False,
 ) -> Dict[str, Any]:
     """Configure a Bunny Standard Pull Zone to mirror divine-router's API cache contract."""
     update: Dict[str, Any] = {
@@ -233,6 +235,10 @@ def configure_api_pull_zone(
         "MiddlewareScriptId": middleware_script_id,
         "EdgeScriptExecutionPhase": PRE_CACHE_EXECUTION_PHASE,
     }
+    if prepare_web:
+        update["VerifyOriginSSL"] = True
+        update["CacheErrorResponses"] = False
+        update["QueryStringVaryParameters"] = []
     client.request("POST", f"/pullzone/{pull_zone_id}", update)
 
     # Ensure cache-bypass Edge Rules exist so authenticated, mutating, and
@@ -563,7 +569,49 @@ def configure_api_pull_zone(
             rule["Guid"] = existing_rules[rule["Description"]]["Guid"]
         client.request("POST", f"/pullzone/{pull_zone_id}/edgerules/addOrUpdate", rule)
 
-    return client.request("GET", f"/pullzone/{pull_zone_id}")
+    zone = client.request("GET", f"/pullzone/{pull_zone_id}")
+    if prepare_web:
+        for key in ("VerifyOriginSSL", "CacheErrorResponses", "EnableHostnameVary",
+                    "IgnoreQueryStrings", "QueryStringVaryParameters",
+                    "EdgeScriptExecutionPhase", "MiddlewareScriptId"):
+            if zone.get(key) != update[key]:
+                raise RuntimeError(f"Web Pull Zone did not confirm {key}")
+        enabled = {r.get("Description") for r in zone.get("EdgeRules") or [] if r.get("Enabled")}
+        if not desired_descriptions.issubset(enabled):
+            raise RuntimeError("Web Pull Zone did not confirm all managed rules are enabled")
+    return zone
+
+
+def require_isolated_web_zone(zone: Dict[str, Any], name: str, script_id: int) -> None:
+    hosts = zone.get("Hostnames") or []
+    if (
+        zone.get("Name") != name
+        or zone.get("MiddlewareScriptId") != script_id
+        or zone.get("OriginUrl") != WEB_ORIGIN
+        or len(hosts) != 1
+        or hosts[0].get("IsSystemHostname") is not True
+        or hosts[0].get("Value") != f"{name}.b-cdn.net"
+    ):
+        raise RuntimeError("Expected a dedicated web Pull Zone with only its system hostname")
+
+
+def prepare_web_zone(client: BunnyClient, name: str, script_id: int, zone_id: int) -> None:
+    require_isolated_web_zone(client.request("GET", f"/pullzone/{zone_id}"), name, script_id)
+    zone = configure_api_pull_zone(client, zone_id, middleware_script_id=script_id, prepare_web=True)
+    require_isolated_web_zone(zone, name, script_id)
+    settings = {
+        "PUBLIC_HOST_OVERRIDE": "",
+        "USERNAME_SOURCE": "name-server",
+        "PULL_ZONE_ORIGIN_URL": WEB_ORIGIN,
+    }
+    upsert_env_vars(client, script_id, settings)
+    script = client.request("GET", f"/compute/script/{script_id}")
+    values = {v["Name"]: v.get("DefaultValue") for v in script.get("EdgeScriptVariables") or []}
+    if any(values.get(k) != value for k, value in settings.items()):
+        raise RuntimeError("Web middleware variables were not confirmed")
+    if [z["Id"] for z in script.get("LinkedPullZones") or []] != [zone_id]:
+        raise RuntimeError("Web middleware attachment changed before publish")
+    require_isolated_web_zone(client.request("GET", f"/pullzone/{zone_id}"), name, script_id)
 
 
 def parse_env_pair(item: str) -> Tuple[str, str]:
@@ -580,7 +628,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--name", required=True, help="Bunny Edge Script (and Pull Zone) name")
     ap.add_argument("--mode", choices=["standalone", "middleware"], required=True)
     ap.add_argument("--bundle", required=True, help="Path to bundled JS file")
-    ap.add_argument("--origin", default="https://relay.divine.video", help="Origin URL for middleware Pull Zone")
+    ap.add_argument("--prepare-web", action="store_true",
+                    help="Prepare an existing isolated web middleware zone without attaching public hosts")
+    ap.add_argument("--origin", help="Origin URL for middleware Pull Zone")
     ap.add_argument("--env", action="append", type=parse_env_pair, help="Environment variable KEY=VALUE (repeatable)")
     ap.add_argument("--hostname", action="append", help="Attach custom hostname to Pull Zone (repeatable)")
     ap.add_argument(
@@ -590,6 +640,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     ap.add_argument("--note", default="deploy from divine-router", help="Release note")
     args = ap.parse_args(argv)
+    if args.prepare_web and (
+        args.mode != "middleware" or args.env or args.origin is not None or args.hostname or args.load_free_cert
+    ):
+        ap.error("--prepare-web requires middleware and manages its own settings without custom hostnames")
     if args.mode == "standalone" and (args.hostname or args.load_free_cert):
         ap.error("custom Pull Zone hostnames require --mode middleware")
 
@@ -606,6 +660,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     client = BunnyClient(load_api_key())
     script = find_script_by_name(client, args.name)
 
+    if script is None and args.prepare_web:
+        print("error: web preparation requires an existing script", file=sys.stderr)
+        return 2
     if script is None:
         script_type = SCRIPT_TYPE_MAP[args.mode]
         payload: Dict[str, Any] = {
@@ -637,10 +694,32 @@ def main(argv: Optional[List[str]] = None) -> int:
         # Publishing changes every linked zone, but this command manages just one.
         print("error: use a separate middleware script for each Pull Zone", file=sys.stderr)
         return 2
-    upsert_env_vars(client, script_id, env_vars)
+    if args.prepare_web:
+        if details.get("ScriptType") != SCRIPT_TYPE_MAP["middleware"] or details.get("Name") != args.name:
+            print("error: expected a matching web middleware script", file=sys.stderr)
+            return 2
+        if not linked:
+            print("error: web preparation requires a linked zone", file=sys.stderr)
+            return 2
+        web_zone_id = int(linked[0]["Id"])
+        try:
+            prepare_web_zone(client, args.name, script_id, web_zone_id)
+        except RuntimeError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 2
+    else:
+        upsert_env_vars(client, script_id, env_vars)
     client.request("POST", f"/compute/script/{script_id}/code", {"Code": code})
     client.request("POST", f"/compute/script/{script_id}/publish", {"Note": args.note})
     script = client.request("GET", f"/compute/script/{script_id}")
+    if args.prepare_web:
+        release = script.get("CurrentReleaseId")
+        attachments = [z["Id"] for z in script.get("LinkedPullZones") or []]
+        if not release or release == details.get("CurrentReleaseId") or attachments != [web_zone_id]:
+            print("error: could not confirm a new web release on the expected zone", file=sys.stderr)
+            return 2
+        print(f"Published web release {release} on {args.name}.b-cdn.net. Verify routes before DNS changes.")
+        return 0
     if args.mode == "standalone":
         print(f"Published standalone Edge Script id={script_id} for dashboard preview")
         return 0
@@ -662,7 +741,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 "/pullzone",
                 {
                     "Name": args.name,
-                    "OriginUrl": args.origin,
+                    "OriginUrl": args.origin or "https://relay.divine.video",
                     "Type": 0,  # Standard
                     "MiddlewareScriptId": script_id,
                 },
