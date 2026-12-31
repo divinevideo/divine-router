@@ -259,6 +259,7 @@ def configure_api_pull_zone(
             "ActionType": 3,  # OverrideCacheTime
             "ActionParameter1": "0",
             "ExtraActions": [
+                {"ActionType": 34},  # DisableRequestCoalescing
                 {
                     "ActionType": 5,  # SetResponseHeader
                     "ActionParameter1": "Cache-Control",
@@ -281,6 +282,7 @@ def configure_api_pull_zone(
             "ActionType": 3,  # OverrideCacheTime
             "ActionParameter1": "0",
             "ExtraActions": [
+                {"ActionType": 34},  # DisableRequestCoalescing
                 {
                     "ActionType": 5,  # SetResponseHeader
                     "ActionParameter1": "Cache-Control",
