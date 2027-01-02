@@ -158,6 +158,8 @@ class DeployBunnyTests(unittest.TestCase):
                 if t.get("Type") == 1:
                     for action_type, param in actions:
                         header_actions.append((action_type, param, t.get("Parameter1")))
+        self.assertIn((34, None, "Authorization"), header_actions)
+        self.assertIn((34, None, "X-Pubkey"), header_actions)
         self.assertIn((3, "0", "Authorization"), header_actions)
         self.assertIn((5, "Cache-Control", "Authorization"), header_actions)
         self.assertIn((3, "0", "X-Pubkey"), header_actions)
